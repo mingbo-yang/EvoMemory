@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evomemory-research"
-version = "0.2.0"
+version = "5.4.1"
 description = "Code evolution of agent memory mechanisms with structured evolution experience"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -24,6 +24,7 @@ dev = ["pytest>=8,<10", "build>=1.2", "twine>=5", "Pillow>=10"]
 
 [project.scripts]
 evomemory = "math_apps_online.__main__:main"
+evomemory-rsi = "rsi_paired.__main__:main"
 evomemory-campaign = "phase1_codegen.campaign:main"
 
 [project.urls]
@@ -32,7 +33,7 @@ Issues = "https://github.com/mingbo-yang/EvoMemory/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["evomem*", "phase1_codegen*", "math_apps_online*", "benchmarks*", "scripts*"]
+include = ["evomem*", "rsi_paired*", "phase1_codegen*", "math_apps_online*", "benchmarks*", "scripts*"]
 exclude = ["tests*"]
 
 [tool.setuptools.package-data]
@@ -40,6 +41,38 @@ exclude = ["tests*"]
 
 [tool.pytest.ini_options]
 testpaths = [
+  "tests/test_self_role_decisions.py",
+  "tests/test_role_revision_edits.py",
+  "tests/test_role_refusal_audit.py",
+  "tests/test_self_role_output_budget.py",
+  "tests/test_self_role_correction.py",
+  "tests/test_v54_selection.py",
+  "tests/test_v54_development_audit.py",
+  "tests/test_v54_alfworld_goal.py",
+  "tests/test_v54_role_facts.py",
+  "tests/test_candidate_behavior.py",
+  "tests/test_coevolution_panel.py",
+  "tests/test_mixed_panel.py",
+  "tests/test_coevolution_mixed_native.py",
+  "tests/test_rsi_mixed_roles.py",
+  "tests/test_coevolution_workflow.py",
+  "tests/test_rsi_coevolution_roles.py",
+  "tests/test_reviewer_evidence.py",
+  "tests/test_coevolution_selection.py",
+  "tests/test_coevolution_campaign.py",
+  "tests/test_coevolution_queue.py",
+  "tests/test_rsi_panel.py",
+  "tests/test_rsi_family_panel.py",
+  "tests/test_rsi_family_workflow.py",
+  "tests/test_rsi_family_comparison.py",
+  "tests/test_rsi_family_campaign.py",
+  "tests/test_rsi_family_capacity.py",
+  "tests/test_rsi_audit.py",
+  "tests/test_rsi_repair_audit.py",
+  "tests/test_rsi_workflow.py",
+  "tests/test_rsi_roles.py",
+  "tests/test_rsi_native.py",
+  "tests/test_rsi_native_witness.py",
   "tests/test_release.py",
   "tests/test_import_boundaries.py",
   "tests/core/test_local_service.py",

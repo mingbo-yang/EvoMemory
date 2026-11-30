@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
+from .alfworld_goal import AlfworldGoalError, GOAL_CONTRACT, bind_opening_goal
 from .memory import bound_readout, canonical, digest
 from .policy import GeneratedBudgetExceeded, Rejected, archive_copy, json_copy
+from .storage_budget import storage_budget
 from .program import WorkerStartupError
 from .protocol import EVENTS, HOOK_VERSION as VERSION, HookLimits, WRITE_FIELDS, HOOK_BUDGET_COUNTERS
 
@@ -29,6 +31,9 @@ class HookSession:
             raise Rejected('unknown memory event origin')
         self.origin = origin
         self.state = self.memory.state
+        self.state_tokens = self.memory.stats['stored_tokens']
+        if self.memory.variable_storage and task['family'] != self.memory.context['family']:
+            raise Rejected('Hook task belongs to a different storage allocation')
         self.session = {}
         self.current_memory = {}
         self.trace = []
@@ -54,17 +59,29 @@ class HookSession:
         payload = json_copy(payload)
         if type(payload) is not dict or set(payload) & {'type', 'session'}:
             raise Rejected('Hook payload cannot override event type/session')
+        if self.memory.variable_storage and 'storage_budget' in payload:
+            raise Rejected('Hook payload cannot override host storage_budget')
         event = dict(payload, type=kind, session=self.session)
+        if self.memory.variable_storage:
+            event['storage_budget'] = storage_budget(self.memory.capacity, self.state_tokens)
         if self.origin == 'history_import':
             event.update(mode='history_import', origin='history_import')
         event['budget_remaining'] = {
             key: getattr(self.limits, key) - self.usage[key] for key in HOOK_BUDGET_COUNTERS}
+        goal_binding = None
+        if (kind == 'task_start' and self.context.get('environment') == 'alfworld'
+                and self.context.get('alfworld_goal_contract') == GOAL_CONTRACT):
+            goal_binding = bind_opening_goal(event)
         before = digest(self.state)
         row = dict(version=VERSION, sequence=len(self.trace),
-                   event=json_copy({key: value for key, value in event.items() if key not in {'session', 'budget_remaining'}}),
+                   event=json_copy({key: value for key, value in event.items() if key not in {'session', 'budget_remaining', 'storage_budget'}}),
                    session_hash_before=digest(self.session), input_hash=digest(event),
                    program_hash=self.memory.program.hash, state_hash_before=before,
                    allow_commit=self.allow_write, status='pending')
+        if self.memory.variable_storage:
+            row['storage_budget'] = json_copy(event['storage_budget'])
+        if goal_binding is not None:
+            row['goal_binding'] = goal_binding
         self.trace.append(row)
         owner = self
         class Capabilities:
@@ -76,6 +93,8 @@ class HookSession:
                     raise Rejected('no local model capability broker configured')
                 return owner.memory.capabilities.call(model_id, data, operation=operation)
         try:
+            if goal_binding is not None and goal_binding['status'] != 'bound':
+                raise AlfworldGoalError('ALFWorld task_start.goal: ' + goal_binding['status'])
             receipt = self.memory.program.run('event', self.state, event, self.context,
                 capabilities=Capabilities(), diagnostics=self.memory.diagnostics)
             value = receipt['value']
@@ -85,7 +104,9 @@ class HookSession:
             for key in ('generated_cpu_seconds', 'worker_wall_seconds'):
                 if self.usage[key] > getattr(self.limits, key):
                     raise GeneratedBudgetExceeded('cumulative Hook ' + key + ' budget exceeded')
-            if self.memory.tokenizer.count(canonical(value['state'])) > self.memory.capacity:
+            state_tokens = self.memory.tokenizer.count(canonical(value['state']))
+            if state_tokens > self.memory.capacity:
+                row['budget_violation'] = dict(counter='stored_tokens', used=state_tokens, limit=self.memory.capacity)
                 raise GeneratedBudgetExceeded('Hook persistent state storage budget exceeded')
             if self.memory.tokenizer.count(canonical(value['session'])) > self.limits.session_tokens:
                 raise GeneratedBudgetExceeded('Hook session storage budget exceeded')
@@ -96,11 +117,15 @@ class HookSession:
                     top_k=self.memory.top_k, token_budget=self.memory.read_budget)
                 tokens = tokens if proposed else 0
                 if proposed != self.current_memory:
-                    if self.usage['injected_tokens'] + tokens > self.limits.injected_tokens:
+                    attempted = self.usage['injected_tokens'] + tokens
+                    if attempted > self.limits.injected_tokens:
+                        row['budget_violation'] = dict(counter='injected_tokens', used=attempted,
+                                                       limit=self.limits.injected_tokens)
                         raise GeneratedBudgetExceeded('cumulative Hook memory injection budget exceeded')
                     self.usage['injected_tokens'] += tokens
                 response = proposed
             self.state, self.session = value['state'], value['session']
+            self.state_tokens = state_tokens
             if response is not None:
                 self.current_memory = response
             row.update(status='valid', state_hash_after=digest(self.state),
@@ -113,6 +138,9 @@ class HookSession:
             return response
         except Exception as exc:
             row.update(status='rejected', error_type=type(exc).__name__, error=str(exc))
+            if isinstance(exc, GeneratedBudgetExceeded) and 'budget_violation' in row:
+                exc.budget_violation = dict(row['budget_violation'], event=kind,
+                                            position=row['sequence'], step=event.get('step'))
             if isinstance(exc, WorkerStartupError):
                 row['infrastructure_details'] = json_copy(exc.details)
             self.failed = True

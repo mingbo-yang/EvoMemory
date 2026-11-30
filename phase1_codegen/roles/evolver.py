@@ -100,11 +100,16 @@ Runtime enforces finite JSON, bounded iterations/CPU/memory, {capacity} stored t
 design your own bounded maintenance. No preset algorithm menu or additional agents.
 '''
 
-LANGUAGE_RULES_PROMPT = LANGUAGE_RULES_TEMPLATE.format(
-    capacity=CAPACITY_TOKENS, read_tokens=READ_TOKENS, top_k=READ_TOP_K,
-    builtins=', '.join(sorted(SAFE_CALLS)), methods=', '.join(sorted(SAFE_METHODS)),
-    type_names=', '.join(sorted(TYPE_NAMES)), exception_names=', '.join(sorted(EXCEPTION_NAMES)),
-    language_version=LANGUAGE_VERSION)
+def language_rules_prompt(capacity=CAPACITY_TOKENS):
+    return LANGUAGE_RULES_TEMPLATE.format(
+        capacity=capacity, read_tokens=READ_TOKENS, top_k=READ_TOP_K,
+        builtins=', '.join(sorted(SAFE_CALLS)), methods=', '.join(sorted(SAFE_METHODS)),
+        type_names=', '.join(sorted(TYPE_NAMES)), exception_names=', '.join(sorted(EXCEPTION_NAMES)),
+        language_version=LANGUAGE_VERSION)
+
+
+LANGUAGE_RULES_PROMPT = language_rules_prompt()
+
 
 HOOK_INTERFACE_TEMPLATE = '''The mechanism ABI is {version}. Every candidate must define:
   on_event(state, event, context) -> {{"state": JSON object, "session": JSON object,
@@ -117,7 +122,7 @@ held-out data are supplied. Handle empty state and optional fields.
 interface.event_contract specifies the exact runtime field layout. Current
 environment fields are under event.visible; context contains runtime metadata,
 not the current observation. In visible data the observation field is obs;
-goal exists only if the environment supplies it. Absence is not an empty value.
+{goal_access}
 event.session is task-local scratch state, not another long-term memory layer.
 event.budget_remaining reports resource allowances. Returned state stays private
 during interaction; a valid completed learning task commits once. Read-only
@@ -137,11 +142,17 @@ established by event/Actor-slot evidence, not an empty or unchanged initial slot
 The Actor receives only bounded memory, never executable actions or runtime control.
 '''
 
-HOOK_INTERFACE_PROMPT = HOOK_INTERFACE_TEMPLATE.format(
-    version=HOOK_VERSION, events=', '.join(EVENTS), write_fields='/'.join(WRITE_FIELDS),
-    injected=HookLimits().injected_tokens, calls=HookLimits().model_calls,
-    cpu=HookLimits().generated_cpu_seconds, wall=HookLimits().worker_wall_seconds,
-    session=HookLimits().session_tokens)
+
+def hook_interface_prompt(goal_access):
+    return HOOK_INTERFACE_TEMPLATE.format(
+        goal_access=goal_access, version=HOOK_VERSION, events=', '.join(EVENTS), write_fields='/'.join(WRITE_FIELDS),
+        injected=HookLimits().injected_tokens, calls=HookLimits().model_calls,
+        cpu=HookLimits().generated_cpu_seconds, wall=HookLimits().worker_wall_seconds,
+        session=HookLimits().session_tokens)
+
+
+HOOK_INTERFACE_PROMPT = hook_interface_prompt(
+    'goal exists only if the environment supplies it. Absence is not an empty value.')
 
 PROPOSAL_OUTPUT_PROMPT = '''Return ONLY JSON with exactly three string fields:
 {"source":"complete Python source", "hypothesis":"at most 150 words", "risk":"at most 100 words"}.'''

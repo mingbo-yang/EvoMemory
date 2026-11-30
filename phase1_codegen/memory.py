@@ -8,6 +8,7 @@ import time
 
 from .policy import Rejected, archive_copy, json_copy, validate_state
 from .program import Program
+from .storage_budget import STORAGE_VERSION, family_capacity
 from .protocol import CAPACITY_TOKENS, HOOK_VERSION, READ_TOKENS, READ_TOP_K, WRITE_FIELDS
 
 
@@ -83,7 +84,7 @@ class CodeMemory:
     read_budget = READ_TOKENS
     top_k = READ_TOP_K
 
-    def __init__(self, program, logs, tokenizer, context=None, *, capabilities=None, diagnostics=False):
+    def __init__(self, program, logs, tokenizer, context=None, *, capabilities=None, diagnostics=False, variable_storage=False):
         if not isinstance(program, Program):
             raise TypeError('CodeMemory requires a validated Program')
         started = time.monotonic()
@@ -107,6 +108,15 @@ class CodeMemory:
             if self._context.get('environment') != capabilities.environment:
                 raise Rejected('Model capability pool must match the Task Memory dataset')
             self._context['model_catalog'] = capabilities.describe()
+        self.variable_storage = variable_storage
+        if variable_storage:
+            if (self._context.get('environment') != 'alfworld' or self._context.get('memory_scope') != 'family'
+                    or self._context.get('storage_budget_version', STORAGE_VERSION) != STORAGE_VERSION):
+                raise Rejected('Invalid variable storage context')
+            self.capacity = family_capacity(program.source, self._context.get('family'))
+            self._context['storage_budget_version'] = STORAGE_VERSION
+        elif 'storage_budget_version' in self._context:
+            raise Rejected('Variable storage snapshot requires the registered storage protocol')
         self.memory_scope = self._context.get('memory_scope', 'family')
         if self.memory_scope not in ('family', 'environment'):
             raise Rejected('memory_scope must be family or environment')
@@ -143,13 +153,14 @@ class CodeMemory:
         if self.memory_scope == 'environment':
             if native.get('environment') != self.environment or type(family) is not str or not family:
                 raise Rejected('committed experience must match its environment and task family')
-        elif self.family is not None and family is not None and family != self.family:
+        elif (self.variable_storage and family != self._context['family']
+              or self.family is not None and family is not None and family != self.family):
             raise Rejected('Task Memory cannot cross task families')
         if native.get('error'):
             raise Rejected('cannot commit a failed native episode')
         tokens = self.tokenizer.count(canonical(state))
         if tokens > self.capacity:
-            raise Rejected('generated state exceeds fixed 16384-token storage budget')
+            raise Rejected(f'generated state exceeds fixed {self.capacity}-token storage budget')
         trace = archive_copy(evidence)
         trace.update(status='committed', task_id=native.get('task_id'),
             experience_hash=digest(native), parent_memory_hash=expected_hash, stored_tokens=tokens)
@@ -206,7 +217,7 @@ class CodeMemory:
         return snapshot
 
     @classmethod
-    def from_snapshot(cls, program, snapshot, tokenizer, context=None, *, capabilities=None, diagnostics=False):
+    def from_snapshot(cls, program, snapshot, tokenizer, context=None, *, capabilities=None, diagnostics=False, variable_storage=False):
         """Restore a verified same-program state with zero generated executions.
 
         The enclosing learning archive binds cumulative raw logs. This inner
@@ -225,9 +236,6 @@ class CodeMemory:
         if (not isinstance(program, Program) or snapshot['program_hash'] != program.hash
                 or snapshot['program_identity_hash'] != program.identity_hash):
             raise Rejected('committed state can only restore the identical program')
-        for key in ('capacity', 'read_budget', 'top_k'):
-            if type(snapshot[key]) is not int or snapshot[key] != getattr(cls, key):
-                raise Rejected('committed memory snapshot budget mismatch')
         for key in ('source_log_hash', 'memory_hash'):
             value = snapshot[key]
             if type(value) is not str or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
@@ -247,7 +255,10 @@ class CodeMemory:
         if wire(state) != snapshot['state_wire'] or wire(restored_context) != snapshot['context_wire']:
             raise Rejected('committed memory wire encoding is not canonical insertion order')
         memory = cls(program, [], tokenizer, restored_context if context is None else context,
-                     capabilities=capabilities, diagnostics=diagnostics)
+                     capabilities=capabilities, diagnostics=diagnostics, variable_storage=variable_storage)
+        for key in ('capacity', 'read_budget', 'top_k'):
+            if type(snapshot[key]) is not int or snapshot[key] != getattr(memory, key):
+                raise Rejected('committed memory snapshot budget mismatch')
         if wire(memory._context) != snapshot['context_wire']:
             raise Rejected('committed memory context mismatch')
         if snapshot['memory_scope'] != memory.memory_scope or snapshot['environment'] != memory.environment:
@@ -260,10 +271,11 @@ class CodeMemory:
         if memory.memory_scope == 'environment':
             if family is not None:
                 raise Rejected('environment-scoped snapshot cannot bind one task family')
-        elif len(families) > 1 or family != next(iter(families), None):
+        elif (len(families) > 1 or family != next(iter(families), None)
+              or variable_storage and family is not None and family != memory._context['family']):
             raise Rejected('invalid family-scoped snapshot')
         tokens = tokenizer.count(canonical(state))
-        if type(snapshot['stored_tokens']) is not int or tokens != snapshot['stored_tokens'] or tokens > cls.capacity:
+        if type(snapshot['stored_tokens']) is not int or tokens != snapshot['stored_tokens'] or tokens > memory.capacity:
             raise Rejected('committed memory storage budget or tokenizer mismatch')
         memory._state = state
         memory.family = family
@@ -325,7 +337,8 @@ class CodeMemory:
                 raise Rejected('Task Memory experience must declare the same environment')
             if type(family) is not str or not family:
                 raise Rejected('environment-scoped experience requires its current task family')
-        elif self.family is not None and family is not None and family != self.family:
+        elif (self.variable_storage and family != self._context['family']
+              or self.family is not None and family is not None and family != self.family):
             raise Rejected('Task Memory cannot cross task families')
         if original.get('error'):
             self.stats['skipped_error_episodes'] += 1
@@ -345,9 +358,8 @@ class CodeMemory:
     def read(self, context, *, visible=None):
         """Inspect task_start without changing the bank.
 
-        A supplied native ``visible`` mapping is passed through exactly, even
-        when empty. With no mapping, this internal diagnostic uses only explicit
-        goal/observation query arguments; it does not reconstruct a native event.
+        A supplied native ``visible`` mapping uses the same event contract as a live task.
+        With no mapping, this diagnostic uses only explicit goal/observation arguments.
         """
         context = json_copy(context)
         if type(context) is not dict:
@@ -375,7 +387,7 @@ class CodeMemory:
             receipt = session.trace[-1]['receipt']
             self.read_trace.append(dict(program_hash=self.program.hash, memory_hash=before,
                 context=json_copy(context), runtime_context=json_copy(session.context),
-                event_visible=json_copy(visible),
+                event_visible=json_copy(session.trace[-1]['event']['visible']),
                 input_origin='external_visible' if native_visible else 'explicit_query_diagnostic',
                 raw_readout=session.trace[-1]['response'] or [],
                 unpacked_readout=json_copy(entries), read_tokens=session.usage['injected_tokens'],

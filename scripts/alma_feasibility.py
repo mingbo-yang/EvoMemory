@@ -12,10 +12,12 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
 import time
+import traceback
 import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -77,9 +79,37 @@ def download_metadata():
         sha256=file_hash(META),elapsed=time.monotonic()-start,source='official ALFWorld release 0.2.2'))
     print(json.dumps(read(AUDIT/'metadata_download.json')),flush=True)
 
+def _guard_optional_expert(expert_type):
+    """Keep the native transition if its unused handcoded hint has no target."""
+    gather = expert_type._gather_infos
+    if getattr(gather, '_evomemory_empty_expert_target_guard', False):
+        return
+
+    def gather_infos(expert):
+        try:
+            return gather(expert)
+        except IndexError as error:
+            frames = [frame for frame, _ in traceback.walk_tb(error.__traceback__)]
+            if not (expert.expert_type == 'handcoded'
+                    and len(frames) >= 3
+                    and frames[-1].f_code is random.Random.choice.__code__
+                    and not frames[-1].f_locals['seq']
+                    and frames[-2].f_globals.get('__name__') == 'alfworld.agents.expert.handcoded_expert'
+                    and expert.state.get('extra.expert_plan') == ['look']):
+                raise
+            # AlfredExpert.step already applied the command before computing the
+            # hint. ALMA uses only observation, admissible commands and reward.
+            return None
+
+    gather_infos._evomemory_empty_expert_target_guard = True
+    expert_type._gather_infos = gather_infos
+
+
 def stage(selected=None):
     pinned()
     if not META.exists(): raise RuntimeError('official traj_data.json missing; download official metadata first')
+    from alfworld.agents.environment.alfred_tw_env import AlfredExpert
+    _guard_optional_expert(AlfredExpert)
     target=AUDIT/'alfworld_runtime/evals'
     if not target.exists():
         shutil.copytree(VENDOR/'evals',target,ignore=shutil.ignore_patterns('.env','__pycache__','logs'))

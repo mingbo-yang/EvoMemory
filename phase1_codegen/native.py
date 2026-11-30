@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import sys
 
-from evomem.alma_backend import ACTOR_PARAMETERS, ALMARunner, experience
+from evomem.alma_backend import ALFWORLD_ACTOR_PARAMETERS, ALMARunner, experience
 from evomem.common import BASE_URL, MODEL_NAME, ROOT, RUN as OLD, append, digest, file_hash, write
 from .outcomes import reported_score
 from .memory import CodeMemory
@@ -255,7 +255,10 @@ def isolate_stage(root):
     stage = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(stage)
     stage.AUDIT = Path(root).resolve() / 'alma_audit'
-    stage.META = OLD / 'alma_audit/downloads/json_2.1.1_json.zip'
+    # Public asset preparation places metadata next to the games archive.
+    # Existing frozen installations may only have the original audit download.
+    if not stage.META.is_file():
+        stage.META = OLD / 'alma_audit/downloads/json_2.1.1_json.zip'
     return stage
 
 
@@ -313,9 +316,11 @@ class NativeEvaluator:
         manifest['research_status'] = 'pinned native evaluator constructed; task outcomes recorded separately'
         write(stage.AUDIT / 'source_manifest.json', manifest)
         own_files = ['native.py', 'program.py', 'policy.py', 'worker.py', 'memory.py', 'hooks.py', 'hook_adapter.py', 'protocol.py']
+        if self.context.get('alfworld_goal_contract'):
+            own_files.append('alfworld_goal.py')
         provenance = dict(
             environment='alfworld',
-            actor_parameters=ACTOR_PARAMETERS,
+            actor_parameters=ALFWORLD_ACTOR_PARAMETERS,
             model_fingerprint=model_fingerprint,
             model_name=model_name,
             model_endpoint=base_url,

@@ -1,21 +1,32 @@
-# EvoMemory
+# EvoMemory v5.4.1
+
+每组可提出 0–3 个候选，宿主在评测前按源码去重。v5.4 的记忆机制、Reviewer 和 Evolver 都须在同题比较中严格胜出才能替换已有版本。每个角色的开发证据、每个候选的行为观察以及冻结评测的环境均可回溯。[v5.4 执行与核验](docs/v5.md#v54-的执行与核验)
+
+v5.1 新增受预算约束的分族记忆容量与存储超限返修。使用 `prepare-v5 --storage-evolution` 登记这个版本。预算与返修规则写入新运行的正式题表。[v5.1 运行说明](docs/v5.md#v51-的容量与超限返修)
+
+本目录包含基于 v3 并行评测版本的 **Reviewer 与 Evolver 协同进化初试**。Reviewer 负责诊断，Evolver 负责把诊断变为可测试的记忆机制。两者独立判断是否修订，统一通过环境实测决定是否采纳。六类 ALFWorld 任务共享机制、诊断策略、提案策略及进化历史，每类独立维护任务记忆。十轮混合进化、四组选优与独立 100 题终测见[实验协议](docs/coevolution_pilot.md)。
 
 **Evolving agent memory mechanisms with structured experience from earlier mechanism changes.**
 
-EvoMemory is a research implementation of memory-program evolution. A fixed
-Executor solves tasks, a fixed Reviewer diagnoses and evaluates measured
-behavior, and a fixed Evolver edits the Task Memory program. A second store,
-Evolution Memory, retains evidence about earlier mechanism edits to inform
-later proposals. The Evolver, Reviewer, and Evolution Memory algorithm do not
-evolve themselves.
+EvoMemory evolves the program that supplies memory to a fixed Executor. A
+Reviewer diagnoses observed behavior. Evolution Memory stores evidence
+from earlier edits for subsequent proposals.
 
-This release contains the current development implementation, including the
-`online-same-question-v2` task stream and `code-memory-hooks-v9` ALMA campaigns.
-It is **not a claim of a demonstrated effectiveness gain**. Engineering tests,
-native task outcomes, reviewer decisions, and transfer evidence are distinct.
-Historical experiment outputs and private judging data are not distributed.
+| Workflow | Entry point | What can change |
+|---|---|---|
+| [Six-family v4 campaign](docs/coevolution_pilot.md) | `python -m rsi_paired prepare-coevolution --protocol mixed-10x60` | Shared Task Memory program and independently revisable Reviewer and Evolver strategies |
+| Online task stream | `python -m math_apps_online` | The Task Memory program, with feedback on the same task |
+| ALMA campaign | `python -m phase1_codegen` | The Task Memory program across a registered campaign |
+| [Paired proposal-policy search](docs/rsi_paired.md) | `python -m rsi_paired` | The Task Memory program and the Evolver's proposal policy |
 
-## How it works
+From this paired-search checkout, run `python -m rsi_paired`. Both proposal policies generate fresh mechanisms
+from the same starting program, learning state and external evidence.
+See the [English run guide](docs/rsi_paired.md) or the
+[中文运行说明](docs/rsi_quickstart_zh.md) for the six-task native smoke test.
+The [formal ALFWorld guide](docs/rsi_formal_alfworld.md) describes six rounds per task
+family, the sequential transfer of Evolution Memory and the paired 100-game final tests.
+
+## Task Memory evolution
 
 ```mermaid
 flowchart LR
@@ -50,7 +61,7 @@ Use **Linux and Python 3.10 or 3.11**. The isolation layer requires `libseccomp`
 there is no unrestricted execution fallback.
 
 ```bash
-git clone https://github.com/mingbo-yang/EvoMemory.git
+git clone --branch v4 https://github.com/mingbo-yang/EvoMemory.git
 cd EvoMemory
 python3.10 -m venv .venv
 source .venv/bin/activate
@@ -134,6 +145,7 @@ See [online protocol](docs/online_protocol.md),
 | `phase1_codegen/roles/` | Fixed Reviewer and Evolver implementations |
 | `phase1_codegen/reporting/` | Offline experiment reports |
 | `phase1_codegen/` | Event contract, memory execution, evidence, orchestration, adoption |
+| `rsi_paired/` | Paired proposal-policy search, native smoke run and receipt audit |
 | `math_apps_online/` | Transactional online task-stream scheduling and reporting |
 | `evomem/` | ALMA/model transport and common infrastructure |
 | `benchmarks/` | Pinned MATH/APPS and CrossEp-Emb adapters and host-side judging |
@@ -154,7 +166,7 @@ python -m build
 
 Native integration tests require separately prepared assets and are skipped
 when these assets are absent. Unit tests and fake transports are not research
-results. This packaging release does not run paid inference or a new experiment.
+results. The paired branch documents its native engineering validation separately.
 See [release scope](docs/release_scope.md) for portability edits and validation.
 
 ## License and upstream projects
