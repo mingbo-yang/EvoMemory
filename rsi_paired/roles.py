@@ -828,7 +828,8 @@ class Roles:
                                model_fingerprint=self.identity, public_hash=public_hash, role=role)
             if full_window:
                 intent_data.update(local_prompt_tokens=n, job=self._job)
-            if (self._job or '').startswith('batch/jobs/storage_repairs/'):
+            if (self._job or '').startswith(('batch/jobs/plans/', 'batch/jobs/proposals/',
+                                             'batch/jobs/storage_repairs/')):
                 intent_data['job'] = self._job
             write(intent, intent_data)
             try:

@@ -44,6 +44,7 @@ class Audit:
         self.errors = []
         self.v5 = False
         self.variable_storage = False
+        self.branch_storage_repair = False
         self.development_facts = False
         self.role_output_contract = None
         self.storage_jobs = set()
@@ -818,8 +819,16 @@ class Audit:
         self.variable_storage = registration["protocol"] in STORAGE_EVOLUTION_PROTOCOLS
         if self.variable_storage:
             from .panel import V51_REPAIR_LIMIT
+            from .v51_resource_repair import BRANCH_REPAIR_RULE
             self.check(registration.get("shared_candidate_repair_limit") == V51_REPAIR_LIMIT,
                        "Unregistered shared candidate repair limit")
+            rule = registration.get("storage_repair_rule")
+            self.branch_storage_repair = rule == BRANCH_REPAIR_RULE
+            self.check("storage_repair_rule" not in registration or self.branch_storage_repair,
+                       "Unknown storage repair rule")
+            if self.real:
+                self.check(runtime.get("storage_repair_rule") == rule,
+                           "Runtime storage repair rule differs from registration")
         if self.v5:
             expected = V5_METHOD[registration["protocol"]]
             self.check(registration.get("method_version") == expected, "Unregistered v5 method")

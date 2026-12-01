@@ -186,7 +186,7 @@ def run_arm_stage(root, cfg, manifest, arm, stage):
             raise ValueError('Unregistered campaign stage')
 
 
-def run_arm(root, manifest_path, cfg_path, arm, *, first_round_only=False):
+def run_arm(root, manifest_path, cfg_path, arm, *, first_round_only=False, evolution_only=False):
     manifest_path, cfg_path = Path(manifest_path).resolve(), Path(cfg_path).resolve()
     root = Path(root).resolve()
     manifest, cfg = _read(manifest_path), _read(cfg_path)
@@ -196,7 +196,10 @@ def run_arm(root, manifest_path, cfg_path, arm, *, first_round_only=False):
     with _lock(root):
         save_registration(root / 'registration.json', manifest)
         save_registration(model_configuration_path(root, manifest, cfg), _configuration(cfg))
-        stages = [_round_name(0)] if first_round_only or manifest["protocol"] in V5_SMOKE_PROTOCOLS else [*(_round_name(i) for i in range(manifest['rounds'])), 'selection']
+        smoke = first_round_only or manifest["protocol"] in V5_SMOKE_PROTOCOLS
+        stages = [_round_name(i) for i in range(1 if smoke else manifest['rounds'])]
+        if not (smoke or evolution_only):
+            stages.append('selection')
         for stage in stages:
             print(f'{arm} {stage}', flush=True)
             subprocess.run([sys.executable, '-m', 'rsi_paired', 'coevolve-stage', '--manifest', str(manifest_path),

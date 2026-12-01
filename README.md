@@ -4,7 +4,7 @@
 
 v5.1 新增受预算约束的分族记忆容量与存储超限返修。使用 `prepare-v5 --storage-evolution` 登记这个版本。预算与返修规则写入新运行的正式题表。[v5.1 运行说明](docs/v5.md#v51-的容量与超限返修)
 
-本目录包含基于 v3 并行评测版本的 **Reviewer 与 Evolver 协同进化初试**。Reviewer 负责诊断，Evolver 负责把诊断变为可测试的记忆机制。两者独立判断是否修订，统一通过环境实测决定是否采纳。六类 ALFWorld 任务共享机制、诊断策略、提案策略及进化历史，每类独立维护任务记忆。十轮混合进化、四组选优与独立 100 题终测见[实验协议](docs/coevolution_pilot.md)。
+本目录包含基于 v3 并行评测版本的 **Reviewer 与 Evolver 协同进化初试**。Reviewer 负责诊断，Evolver 负责把诊断变为可测试的记忆机制。两者独立判断是否修订，统一通过环境实测决定是否采纳。六类 ALFWorld 任务共享机制、诊断策略、提案策略及进化历史，每类独立维护任务记忆。正式论文指定 D 为完整方法，A/B/C 为消融。各组完成预登记轮次后，通过 `coevolve-frozen` 从最后的部署检查点直接跑同一套 100 题。 [冻结评测命令](docs/v5.md#正式论文的冻结评测)
 
 **Evolving agent memory mechanisms with structured experience from earlier mechanism changes.**
 

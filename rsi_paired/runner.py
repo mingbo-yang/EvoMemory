@@ -207,7 +207,9 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
         if manifest["protocol"] in STORAGE_EVOLUTION_PROTOCOLS:
             from phase1_codegen.roles import evolver as memory_author
             from phase1_codegen import hooks, memory, storage_budget
+            from .v51_resource_repair import BRANCH_REPAIR_RULE
             dependencies["storage_evolution"] = manifest["storage_evolution"]
+            dependencies["storage_repair_rule"] = BRANCH_REPAIR_RULE
             dependencies["software"].update({m.__name__: file_hash(m.__file__)
                                              for m in (hooks, memory, storage_budget, memory_author)})
             dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v51_*.py"))})

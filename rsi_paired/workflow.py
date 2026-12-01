@@ -368,6 +368,7 @@ class _Batch:
         self.execution_summaries = {}
         self.group_inputs = {}
         self.repaired_storage_sources = set()
+        self.branch_storage_repair = False
         self.gate_sources = {}
         self.sampling = {}
         self.fingerprint = str(getattr(adapter, "fingerprint", type(adapter).__qualname__))
@@ -378,8 +379,14 @@ class _Batch:
         if self.v5_enabled:
             from .panel import STORAGE_EVOLUTION_PROTOCOLS, V5_METHOD, V51_REPAIR_LIMIT
             from .v5_groups import STRICT_SELECTION_RULE
+            existing = self.j.root / "registration.json"
+            previous = _read(existing) if existing.is_file() else None
             if protocol in STORAGE_EVOLUTION_PROTOCOLS:
+                from .v51_resource_repair import BRANCH_REPAIR_RULE
                 registration["shared_candidate_repair_limit"] = V51_REPAIR_LIMIT
+                self.branch_storage_repair = previous is None or "storage_repair_rule" in previous
+                if self.branch_storage_repair:
+                    registration["storage_repair_rule"] = BRANCH_REPAIR_RULE
             registration["method_version"] = V5_METHOD[protocol]
             role_contract = getattr(adapter, "role_output_contract", None)
             if role_contract is not None:
@@ -390,8 +397,7 @@ class _Batch:
                 registration["role_corrections_per_role_per_round"] = ROLE_CORRECTIONS_PER_ROUND
             # Reusing the original panel does not change its task registration.
             # Bind the deployment rules separately; on resume honor the sealed round.
-            existing = self.j.root / "registration.json"
-            self.strict_selection = not existing.is_file() or "selection_rule" in _read(existing)
+            self.strict_selection = previous is None or "selection_rule" in previous
             if self.strict_selection:
                 registration["selection_rule"] = STRICT_SELECTION_RULE
             elif self.retain_parent_on_memory_tie:

@@ -52,11 +52,18 @@ def parser():
         if command in ("coevolve-arm", "coevolve-stage"):
             run.add_argument("--arm", choices=("A", "B", "C", "D"), required=True)
         if command == "coevolve-arm":
-            run.add_argument("--first-round-only", action="store_true", help="Run only this arm's first registered evolution round")
+            mode = run.add_mutually_exclusive_group()
+            mode.add_argument("--first-round-only", action="store_true", help="Run only this arm's first registered evolution round")
+            mode.add_argument("--evolution-only", action="store_true", help="Finish the registered rounds without a selection panel")
         if command == "coevolve-final":
             run.add_argument("--winner", required=True, type=Path)
         if command in ("campaign-stage", "coevolve-stage"):
             run.add_argument("--stage", required=True)
+    frozen = sub.add_parser("coevolve-frozen", help="Evaluate designated arms at the end of their registered budgets")
+    frozen.add_argument("--manifest", required=True, type=Path)
+    frozen.add_argument("--model", action="append", nargs=2, required=True, type=Path, metavar=("CONFIG", "RUN_ROOT"),
+                        help="Model configuration and its registered run directory. Repeat for additional models.")
+    frozen.add_argument("--arms", nargs="+", choices=("A", "B", "C", "D"), required=True)
     return p
 
 
@@ -121,6 +128,20 @@ def main(argv=None):
         save_registration(args.out, manifest)
         print("Registered", manifest["scope"], "tasks in", args.out)
         return
+    if args.command == "coevolve-frozen":
+        models = [(cfg.resolve(), root.resolve()) for cfg, root in args.model]
+        if len(set(args.arms)) != len(args.arms) or len({root for _, root in models}) != len(models):
+            raise ValueError("Frozen evaluation requires distinct arms and model run directories")
+        if len(models) > 1:
+            import subprocess
+            import sys
+            # Each native process must import model defaults after binding its own configuration.
+            for cfg, root in models:
+                subprocess.run([sys.executable, "-m", "rsi_paired", "coevolve-frozen",
+                                "--manifest", str(args.manifest.resolve()), "--model", str(cfg), str(root),
+                                "--arms", *args.arms], check=True)
+            return
+        args.model_config, args.out = models[0]
     args.out = args.out.resolve()
     cfg = json.loads(args.model_config.read_text())
     manifest = json.loads(args.manifest.read_text())
@@ -133,10 +154,15 @@ def main(argv=None):
         if args.command == "coevolve-arm":
             if args.first_round_only:
                 run_arm(args.out, args.manifest, args.model_config, args.arm, first_round_only=True)
+            elif args.evolution_only:
+                run_arm(args.out, args.manifest, args.model_config, args.arm, evolution_only=True)
             else:
                 run_arm(args.out, args.manifest, args.model_config, args.arm)
         elif args.command == "coevolve-stage":
             run_arm_stage(args.out, cfg, manifest, args.arm, args.stage)
+        elif args.command == "coevolve-frozen":
+            from .coevolution_frozen import run_frozen
+            run_frozen(args.out, cfg, manifest, args.arms)
         else:
             run_champion(args.out, cfg, manifest, args.winner)
         return

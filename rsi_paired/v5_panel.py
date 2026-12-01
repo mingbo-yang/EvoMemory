@@ -4,7 +4,7 @@ from zipfile import ZipFile
 
 from evomem.common import digest, file_hash
 from .coevolution_panel import validate_registered_task
-from .mixed_panel import _catalogue, validate_mixed_manifest
+from .mixed_panel import VAL_SPLITS, _catalogue, validate_mixed_manifest
 from .panel import (COEVOLUTION_MIXED_10X60_PROTOCOL, MIXED_FAMILIES, V5_FORMAL, V5_SMOKE,
                     V51_FORMAL, V51_SMOKE, V52_FORMAL, V52_SMOKE, V52_PROTOCOLS, STORAGE_EVOLUTION_PROTOCOLS,
                     V5_FORMAL_PROTOCOLS, V5_SMOKE_PROTOCOLS, V51_REPAIR_LIMIT, _task, validate_mixed_round)
@@ -84,9 +84,17 @@ def validate_registration(plan):
         raise ValueError('Invalid v5 smoke registration')
     batch = plan['batches'][0]
     validate_mixed_round(batch, 1)
-    tasks = [t for rows in batch.values() for t in rows]
+    development = [t for rows in batch.values() for t in rows]
+    final = plan.get('final', [])
+    if not isinstance(final, list):
+        raise ValueError('Engineering final panel must contain registered holdout tasks')
+    for task in final:
+        if task['family'] not in MIXED_FAMILIES:
+            raise ValueError('Unknown engineering final task family')
+        validate_registered_task(task, plan['seed'], task['family'], VAL_SPLITS)
+    tasks = development + final
     for key in ('id', 'group_id', 'archive_member', 'game_sha256'):
-        if len({t[key] for t in tasks}) != 18:
+        if len({t[key] for t in tasks}) != len(tasks):
             raise ValueError('Repeated engineering game')
-    for task in tasks:
+    for task in development:
         validate_registered_task(task, plan['seed'], task['family'], {'train'})

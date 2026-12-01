@@ -56,3 +56,8 @@ def test_storage_evolution_is_registered_separately(tmp_path, monkeypatch):
     validate_coevolution_manifest(smoke)
     assert smoke['protocol'] == V51_SMOKE
     assert coevolution_shape(V51_SMOKE) == (1, 6)
+    smoke['final'] = original['selection'][:1]
+    validate_coevolution_manifest(smoke)
+    smoke['final'] *= 2
+    with pytest.raises(ValueError, match='Repeated engineering game'):
+        validate_coevolution_manifest(smoke)

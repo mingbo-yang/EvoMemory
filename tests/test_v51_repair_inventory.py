@@ -45,6 +45,38 @@ def test_valid_retry_and_ambiguous_attempt(tmp_path):
     assert audit.report['costs']['storage_corrections']['missing_cost_rows'] == 1
 
 
+def test_candidate_costs_are_separate_by_branch_and_kind(tmp_path):
+    audit, template, _ = synthetic(tmp_path)
+    audit.branch_storage_repair = True
+    jobs = [('O', 'plans/O/0', 'plan_group', 10),
+            ('N', 'proposals/N2/initial/0', 'propose', 20),
+            ('O', 'storage_repairs/O-ab/1', 'propose', 30),
+            ('N', 'storage_repairs/N-ab/1', 'propose', 40)]
+    cost_file = tmp_path / 'roles/role_costs.jsonl'
+    for branch, job, role, prompt_tokens in jobs:
+        if job.startswith('storage_repairs/'):
+            folder = audit.batch / 'jobs' / job
+            folder.mkdir(parents=True)
+            (folder / 'result.json').write_text(json.dumps({'request_hash': digest(branch)}))
+            audit._job_binding(job, branch)
+        wire = dict(role=role, job=f'batch/jobs/{job}/private', request=template['request'],
+                    model_fingerprint=template['model_fingerprint'], policy_hash=template['policy_hash'])
+        key = digest(wire)
+        audit.intents[key] = [dict(wire, public_hash='e')]
+        response = tmp_path / 'roles/requests' / key / 'response.json'
+        response.parent.mkdir()
+        usage = dict(prompt_tokens=prompt_tokens, completion_tokens=3)
+        response.write_text(json.dumps(dict(usage=usage)))
+        with cost_file.open('a') as stream:
+            stream.write(json.dumps(dict(request_key=key, role=role, status='received', **usage)) + '\n')
+    verify_repair_inventory(audit, 'paired_complete')
+    assert audit.errors == []
+    rows = audit.report['costs']['candidate_branches']
+    assert rows['O']['generation']['prompt_tokens'] == 10 and rows['O']['storage_repair']['prompt_tokens'] == 30
+    assert rows['N']['generation']['prompt_tokens'] == 20 and rows['N']['storage_repair']['prompt_tokens'] == 40
+    assert all(item['requests'] == item['intents'] == 1 for branch in ('O', 'N') for item in rows[branch].values())
+
+
 def test_reject_stray_checks_and_retry_mutations(tmp_path):
     audit, sent, key = synthetic(tmp_path)
     (audit.batch/'jobs/storage_checks/ab/3').mkdir()

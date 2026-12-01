@@ -150,7 +150,7 @@ def verify_group(audit, prefix, policy, packet, mother, reg):
 
 def verify_resource_repairs(audit, phase, names, mother, records, seed):
     """Derive each effective source from the submitted slot, measured failure and signed correction."""
-    from .v51_resource_repair import correction_owners, correction_loop, storage_measurement
+    from .v51_resource_repair import correction_key, correction_owners, correction_loop, storage_measurement
     from .workflow import ContractError
 
     slots = {name: audit.load(f'slots/{name}.json') for name in names}
@@ -159,9 +159,10 @@ def verify_resource_repairs(audit, phase, names, mother, records, seed):
     if sealed is None:
         audit.check(records is None, f'Missing {phase} resource correction seal')
         return sources
-    owners = correction_owners(slots, seed)
+    branch_scoped = audit.branch_storage_repair
+    owners = correction_owners(slots, seed, branch_scoped=branch_scoped)
     prior = {}
-    if phase == 'meta':
+    if phase == 'meta' and not branch_scoped:
         prior = audit.load('resource_repairs/primary.json', {})
     used = set(prior)
     for prior_receipt in prior.values():
@@ -172,7 +173,9 @@ def verify_resource_repairs(audit, phase, names, mother, records, seed):
         if not row['valid']:
             continue
         key = row['source_hash']
-        if key in used or name != owners[key] or row['source'] == mother['framework']:
+        identity = correction_key(name, key, branch_scoped)
+        sources_used = set() if branch_scoped else used
+        if key in sources_used or name != owners[identity] or row['source'] == mother['framework']:
             continue
         prep_job = 'preparation/' + key
         probe_job = 'preflight/' + key
@@ -208,7 +211,7 @@ def verify_resource_repairs(audit, phase, names, mother, records, seed):
         packet_file = {'P': 'H_pre.json', 'O': 'H_meta_old.json', 'N': 'H_meta_new.json'}[name[0]]
         packet = audit.load(packet_file)
         def generate(binding, previous, error):
-            job = f"storage_repairs/{key}/{binding['index']}"
+            job = f"storage_repairs/{identity}/{binding['index']}"
             audit._job_binding(job, binding)
             reply = audit.outcome(job)
             if reply is None:
@@ -223,7 +226,7 @@ def verify_resource_repairs(audit, phase, names, mother, records, seed):
             return result['source']
 
         def check(index, source):
-            job = f'storage_checks/{key}/{index}'
+            job = f'storage_checks/{identity}/{index}'
             audit._job_binding(job, [digest(source), digest(mother)])
             verdict = audit.outcome(job)
             if verdict is None:
@@ -254,10 +257,11 @@ def verify_resource_repairs(audit, phase, names, mother, records, seed):
             return True, None, None
 
         aliases = [s for s in names if s[0] == name[0] and slots[s]['source_hash'] == key]
-        receipt, effective = correction_loop(row, facts, aliases, digest(mother), used, generate, check, qualify)
+        receipt, effective = correction_loop(row, facts, aliases, digest(mother), sources_used, generate, check, qualify,
+                                              paired_seed=seed if branch_scoped and phase == 'meta' else None)
         if effective is not None:
             sources.update(dict.fromkeys(aliases, effective))
-        expected[key] = receipt
+        expected[identity] = receipt
     audit.check(sealed == expected, f'Wrong {phase} storage repair evidence or attribution')
     if records is not None:
         by_slot = {slot: item for item in expected.values() for slot in item['aliases']}

@@ -109,9 +109,8 @@ def test_resume_after_correction_reuses_sealed_model_reply(tmp_path):
     assert audit_run(tmp_path)['status']=='verified_workflow_only'
 
 
-def test_shared_original_only_chosen_policy_may_receive_credit(tmp_path):
-    from rsi_paired.v51_resource_repair import correction_owners
-
+@pytest.mark.parametrize('same_replacement', [True, False])
+def test_shared_overflow_repairs_both_branches_before_deduplication(tmp_path, same_replacement):
     class Paired(StorageFixture):
         def plan_group(self, policy, parent, packet, seed, **kwargs):
             prefix = self.job.parent.parent.name
@@ -126,21 +125,48 @@ def test_shared_original_only_chosen_policy_may_receive_credit(tmp_path):
         def revise_component(self, role, policy, packet, *, decision=None):
             return super().revise_component(role, policy, packet)
 
-    api = Paired('preflight','corrected')
+        def propose_hypothesis(self, policy, parent, packet, seed, previous, error, index, hypothesis, duplicate=None):
+            if error is not None:
+                self.repair_requests.append((self.job.parents[1].name, digest(policy), seed))
+            return super().propose_hypothesis(policy, parent, packet, seed, previous, error, index, hypothesis, duplicate)
+
+    api = Paired('preflight', ['corrected', 'corrected' if same_replacement else 'other-corrected'])
+    api.repair_requests = []
+    api.scores['other-corrected'] = 6
     api.update = {'reviewer','evolver'}
-    execute(tmp_path,api)
+    result = execute(tmp_path, api)
     b = tmp_path/'batch'
     rows = json.loads((b/'meta_results.json').read_text())
     failure = digest('oversized')
-    slots = {n: json.loads((b/f'slots/{n}.json').read_text()) for n in ('N1','O1')}
-    seed = json.loads((b/'registration.json').read_text())['seed']
-    chosen = correction_owners(slots, seed)[failure]
-    assert correction_owners(dict(reversed(list(slots.items()))), seed)[failure] == chosen
-    assert len(api.corrections) == 1
-    assert rows[chosen]['source'] == 'corrected' and rows[chosen]['valid']
-    other = ({'O1','N1'} - {chosen}).pop()
-    assert rows[other]['source'] == 'oversized' and not rows[other]['valid']
+    repairs = json.loads((b/'resource_repairs/meta.json').read_text())
+    assert set(repairs) == {f'O-{failure}', f'N-{failure}'}
+    assert len(api.repair_requests) == 2
+    assert {identity for identity, _, _ in api.repair_requests} == set(repairs)
+    assert len({policy for _, policy, _ in api.repair_requests}) == 2
+    assert len({seed for _, _, seed in api.repair_requests}) == 1
+    for arm in ('O', 'N'):
+        row = rows[arm + '1']
+        assert row['valid'] and row['resource_repair'] == repairs[f'{arm}-{failure}']
+        assert row['resource_repair']['aliases'] == [arm + '1']
+    assert (rows['O1']['eval_key'] == rows['N1']['eval_key']) == same_replacement
+    assert [source for _, source in api.evals].count('corrected') == 1
+    assert result['history'][-1]['role_selection_reason'] != 'no_comparison'
     assert audit_run(tmp_path)['status'] == 'verified_workflow_only'
+    assert execute(tmp_path, api) == result
+    assert len(api.repair_requests) == 2
+
+
+def test_paired_storage_seed_matches_despite_different_slots_and_spent_draws():
+    from rsi_paired.v51_resource_repair import repair_binding
+
+    source = 'oversized'
+    common = dict(source_hash=digest(source), hypothesis={}, requested_evolver_hash='policy',
+                  proposal_context_hash='packet')
+    old = dict(common, slot='O1', seed=9, syntax_repairs=2)
+    new = dict(common, slot='N3', seed=10, syntax_repairs=0)
+    a = repair_binding(old, 'mother', 3, source, 'overflow', paired_seed=42)
+    b = repair_binding(new, 'mother', 1, source, 'overflow', paired_seed=42)
+    assert a['seed'] == b['seed'] and a['index'] != b['index']
 
 
 @pytest.mark.parametrize(('spent','corrections','statuses','winner'), [

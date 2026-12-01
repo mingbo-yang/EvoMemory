@@ -47,8 +47,23 @@ def qualification_measurement(root, key):
     return storage_measurement(outcome('preparation'), outcome('preflight'))
 
 
-def correction_owners(slots, seed):
-    """A duplicate in both optimizer branches receives one seeded author, independent of slot count."""
+BRANCH_REPAIR_RULE = 'branch_source_v1'
+
+
+def correction_key(slot, source_hash, branch_scoped):
+    return f'{slot[0]}-{source_hash}' if branch_scoped and slot[0] in ('O', 'N') else source_hash
+
+
+def correction_owners(slots, seed, *, branch_scoped=False):
+    """Choose a representative per repair key under the registered rule."""
+    if branch_scoped:
+        owners = {}
+        candidates = ((name, row) for name, row in slots.items()
+                      if name not in ('parent', 'retained') and row.get('source_hash') is not None)
+        for name, row in sorted(candidates):
+            owners.setdefault(correction_key(name, row['source_hash'], True), name)
+        return owners
+
     branches = {}
     for name, row in slots.items():
         if name in ('parent', 'retained') or row.get('source_hash') is None:
@@ -64,14 +79,20 @@ def correction_owners(slots, seed):
     return owners
 
 
-def repair_binding(slot, mother_hash, index, previous, error):
+def repair_binding(slot, mother_hash, index, previous, error, *, paired_seed=None):
+    if paired_seed is None:
+        seed = _seed(slot['seed'], 'storage-repair', index)
+    else:
+        # Match resource draws even if the same source occupied different slots
+        # or the two branches spent different amounts on syntax correction.
+        seed = _seed(paired_seed, 'paired-storage-repair', slot['source_hash'], index - slot['syntax_repairs'])
     return dict(owner=slot['slot'], original=slot['source_hash'], mother=mother_hash,
                 evolver=slot['requested_evolver_hash'], packet=slot['proposal_context_hash'],
-                hypothesis=slot['hypothesis'], index=index, seed=_seed(slot['seed'], 'storage-repair', index),
+                hypothesis=slot['hypothesis'], index=index, seed=seed,
                 previous=digest(previous), error=error)
 
 
-def correction_loop(owner, facts, aliases, mother_hash, used_sources, generate, check, qualify):
+def correction_loop(owner, facts, aliases, mother_hash, used_sources, generate, check, qualify, *, paired_seed=None):
     """Reconstruct the budget from original syntax draws and each subsequent generated draft.
 
     Callbacks either execute journaled operations or read and validate their saved receipts.
@@ -90,7 +111,7 @@ def correction_loop(owner, facts, aliases, mother_hash, used_sources, generate, 
     used_sources.add(key)
     effective = None
     for index in range(spent + 1, V51_REPAIR_LIMIT + 1):
-        binding = repair_binding(owner, mother_hash, index, previous, error)
+        binding = repair_binding(owner, mother_hash, index, previous, error, paired_seed=paired_seed)
         attempt = dict(index=index, input_source_hash=digest(previous), error=error, output_source_hash=None)
         receipt['attempts'].append(attempt)
         receipt['repair_draws_used'] = index
@@ -138,18 +159,23 @@ def correction_loop(owner, facts, aliases, mother_hash, used_sources, generate, 
 def repair_storage_candidates(batch, records, phase, qualify):
     """Resolve the registered slots before dispatching this panel, preserving original sealed drafts."""
     receipts = {}
-    owners = correction_owners(records, batch.seed)
-    for name, key in [(name, row['source_hash']) for name, row in records.items()
+    branch_scoped = batch.branch_storage_repair
+    sources = records.copy()
+    owners = correction_owners(sources, batch.seed, branch_scoped=branch_scoped)
+    for name, key in [(name, row['source_hash']) for name, row in sources.items()
                       if not row['valid'] and row.get('rejection_stage') and name not in ('parent', 'retained')]:
-        if key in batch.repaired_storage_sources or name != owners[key]:
+        identity = correction_key(name, key, branch_scoped)
+        used = set() if branch_scoped else batch.repaired_storage_sources
+        if key in used or name != owners[identity]:
             continue
         facts = qualification_measurement(batch.j.root, key)
         if facts is None:
             continue
-        owner = records[name]
         policy, packet = batch.group_inputs[name[0]]
-        aliases = [n for n, r in records.items() if n.startswith(name[0]) and r.get('source_hash') == key]
-        originals = {n: records[n] for n in aliases}
+        candidates = sources if branch_scoped else records
+        owner = candidates[name]
+        aliases = [n for n, r in candidates.items() if n.startswith(name[0]) and r.get('source_hash') == key]
+        originals = {n: candidates[n] for n in aliases}
 
         def generate(binding, previous, error):
             def call():
@@ -161,10 +187,10 @@ def repair_storage_candidates(batch, records, phase, qualify):
                 if not isinstance(response.get('source'), str) or not response['source'].strip():
                     raise ContractError('Storage repair requires complete source')
                 return response
-            return batch.j.job(f"storage_repairs/{key}/{binding['index']}", binding, call)['source']
+            return batch.j.job(f"storage_repairs/{identity}/{binding['index']}", binding, call)['source']
 
         def check(index, source):
-            batch.j.job(f'storage_checks/{key}/{index}', [digest(source), batch.mother_hash],
+            batch.j.job(f'storage_checks/{identity}/{index}', [digest(source), batch.mother_hash],
                         lambda: batch.api.check(source))
 
         def requalify(source):
@@ -179,9 +205,9 @@ def repair_storage_candidates(batch, records, phase, qualify):
             failure = qualification_measurement(batch.j.root, row['source_hash']) if not row['valid'] else None
             return row['valid'], row.get('error'), failure
 
-        receipt, _ = correction_loop(owner, facts, aliases, batch.mother_hash, batch.repaired_storage_sources,
-                                     generate, check, requalify)
-        receipts[key] = receipt
+        receipt, _ = correction_loop(owner, facts, aliases, batch.mother_hash, used, generate, check, requalify,
+                                     paired_seed=batch.seed if branch_scoped and phase == 'meta' else None)
+        receipts[identity] = receipt
         for n in aliases:
             records[n]['resource_repair'] = receipt
     batch.j.seal('resource_repairs/' + phase, receipts)

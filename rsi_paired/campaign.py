@@ -96,6 +96,26 @@ def _native_evaluation_key(fingerprint, source, tasks, seeds, arm=None):
     return digest(binding)
 
 
+def _native_result(state, key, tasks, rows, index, arm=None):
+    categories = defaultdict(Counter)
+    for task, row in zip(tasks, rows, strict=True):
+        for category in (task["family"], "split/" + task["split"], "all"):
+            c = categories[category]
+            c["attempted"] += 1
+            c["succeeded"] += row["score"]
+            c["verified_native"] += row["status"] == "completed"
+            c["mechanism_failures"] += row["status"] == "method_eval_failure"
+    result = dict(index=index, mechanism_hash=digest(state["mechanism"]), policy_hash=digest(state["evolver"]),
+                  evaluation_key=key, counts={k: dict(v) for k, v in categories.items()},
+                  episodes=[dict(task_id=r["task_id"], score=r["score"], native_score=r["native_score"],
+                                 status=r["status"], episode_hash=r["episode_hash"]) for r in rows])
+    if arm is not None:
+        result["arm"] = arm
+        for episode, row in zip(result["episodes"], rows, strict=True):
+            episode["recorded_steps"] = row["evidence"]["steps"]
+    return result
+
+
 def _native_panel(root, adapter, states, tasks, seed, *, arms=None):
     if arms is not None and (len(arms) != len(states) or len(set(arms)) != len(states)):
         raise ValueError("Each independently executed frozen arm needs a distinct name")
@@ -111,26 +131,8 @@ def _native_panel(root, adapter, states, tasks, seed, *, arms=None):
         evaluations[key] = (source, {})
 
     programs = _evaluate_candidates(journal, evaluations.items(), tasks, seeds, classified=arms is not None)
-    results = []
-    for index, (state, key) in enumerate(zip(states, keys, strict=True)):
-        source, policy = state["mechanism"], state["evolver"]
-        rows = programs[key]
-        categories = defaultdict(Counter)
-        for task, row in zip(tasks, rows):
-            for k in (task["family"], "split/" + task["split"], "all"):
-                c = categories[k]
-                c["attempted"] += 1
-                c["succeeded"] += row["score"]
-                c["verified_native"] += row["status"] == "completed"
-                c["mechanism_failures"] += row["status"] == "method_eval_failure"
-        results.append(dict(index=index, mechanism_hash=digest(source), policy_hash=digest(policy),
-                            evaluation_key=key, counts={k: dict(v) for k, v in categories.items()},
-                            episodes=[dict(task_id=r["task_id"], score=r["score"], native_score=r["native_score"],
-                                           status=r["status"], episode_hash=r["episode_hash"]) for r in rows]))
-        if arms is not None:
-            results[-1]["arm"] = arms[index]
-            for episode, row in zip(results[-1]["episodes"], rows):
-                episode["recorded_steps"] = row["evidence"]["steps"]
+    results = [_native_result(state, key, tasks, programs[key], index, None if arms is None else arms[index])
+               for index, (state, key) in enumerate(zip(states, keys, strict=True))]
 
     audit = Audit(root)
     audit.is_mixed = getattr(adapter, "protocol", None) in MIXED_PROTOCOLS

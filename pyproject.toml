@@ -60,6 +60,7 @@ testpaths = [
   "tests/test_reviewer_evidence.py",
   "tests/test_coevolution_selection.py",
   "tests/test_coevolution_campaign.py",
+  "tests/test_coevolution_frozen.py",
   "tests/test_coevolution_queue.py",
   "tests/test_rsi_panel.py",
   "tests/test_rsi_family_panel.py",

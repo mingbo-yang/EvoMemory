@@ -30,13 +30,27 @@ def verify_repair_inventory(audit, status):
     if not audit.real:
         return
     costs_by_key = defaultdict(list)
-    from .audit import lines, read
+    from .audit import lines, read, totals
     costs_file = audit.root / 'roles/role_costs.jsonl'
     if costs_file.exists():
         for row in lines(costs_file):
             costs_by_key[row.get('request_key')].append(row)
     intended = paid = missing = 0
+    branch_costs = {branch: {kind: [] for kind in ('generation', 'storage_repair')} for branch in ('P', 'O', 'N')}
+    branch_intents = defaultdict(int)
     for key, sends in audit.intents.items():
+        candidate = _candidate_job(sends[0].get('job')) if audit.branch_storage_repair else None
+        if candidate is not None:
+            branch, kind = candidate
+            for send in sends:
+                binding = {k: send.get(k) for k in ('role', 'job', 'model_fingerprint', 'policy_hash', 'request')}
+                audit.check(digest(binding) == key and send.get('job') == sends[0].get('job'),
+                            'Invalid candidate cost attribution')
+            billed = costs_by_key[key]
+            audit.check(len(billed) <= len(sends) and all(row.get('role') == sends[0]['role'] for row in billed),
+                        'Candidate cost differs from the recorded send')
+            branch_intents[branch, kind] += len(sends)
+            branch_costs[branch][kind].extend(billed)
         relevant = [s for s in sends if (s.get('job') or '').startswith('batch/jobs/storage_repairs/')]
         if not relevant:
             continue
@@ -66,6 +80,25 @@ def verify_repair_inventory(audit, status):
                 audit.check(all(received[0].get(k) == usage.get(k) for k in ('prompt_tokens', 'completion_tokens')),
                             'Storage correction token cost differs from response')
     audit.report['costs']['storage_corrections'] = dict(intents=intended, cost_rows=paid, missing_cost_rows=missing)
+    if audit.branch_storage_repair:
+        audit.report['costs']['candidate_branches'] = {
+            branch: {kind: dict(totals(rows), intents=branch_intents[branch, kind])
+                     for kind, rows in by_kind.items()}
+            for branch, by_kind in branch_costs.items()
+        }
+
+
+def _candidate_job(job):
+    parts = (job or '').split('/')
+    if len(parts) < 5 or parts[:2] != ['batch', 'jobs'] or parts[-1] != 'private':
+        return None
+    group, slot = parts[2:4]
+    if group == 'storage_repairs':
+        branch = slot.partition('-')[0] if '-' in slot else 'P'
+        return (branch, 'storage_repair') if branch in ('P', 'O', 'N') else None
+    if group in ('plans', 'proposals') and slot[:1] in ('P', 'O', 'N'):
+        return slot[0], 'generation'
+    return None
 
 
 def _prefixes(job):
