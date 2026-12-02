@@ -5,7 +5,7 @@ from phase1_codegen.roles.evolver import LANGUAGE_RULES_PROMPT, hook_interface_p
 from phase1_codegen.protocol import CAPACITY_TOKENS, EVENT_CONTRACT
 from phase1_codegen.storage_budget import MIN_CAPACITY_TOKENS, MAX_CAPACITY_TOKENS, PREFIX
 from . import v5_inquiry
-from .panel import STORAGE_EVOLUTION_PROTOCOLS, V51_REPAIR_LIMIT, V5_PROTOCOLS
+from .panel import MEMORY_PROTOCOLS, STORAGE_EVOLUTION_PROTOCOLS, V51_REPAIR_LIMIT
 from .roles import AUTHOR, ROLE_SETTINGS, _english_instruction, _evidence_ids, policy_instruction, proposal_source
 from .workflow import ContractError, InfrastructurePending, SLOTS, digest
 
@@ -80,7 +80,7 @@ def family_storage_evidence(banks):
 
 def proposal_contract(adapter):
     protocol = getattr(adapter, 'protocol', None)
-    if protocol not in V5_PROTOCOLS:
+    if protocol not in MEMORY_PROTOCOLS:
         return EVENT_CONTRACT, LANGUAGE_RULES_PROMPT
     contract = deepcopy(EVENT_CONTRACT)
     contract['inputs']['event']['by_type']['task_start']['goal'] = (

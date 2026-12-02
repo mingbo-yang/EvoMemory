@@ -22,7 +22,7 @@ from . import workflow
 from . import coevolution_roles, coevolution_workflow, reviewer_evidence
 from . import witness
 from .native import BASELINE_SOURCE, Native
-from .panel import COEVOLUTION_MIXED_10X60_PROTOCOL, COEVOLUTION_PROTOCOLS, V5_METHOD, V5_PROTOCOLS, STORAGE_EVOLUTION_PROTOCOLS, SEQUENTIAL_PROTOCOLS, save_registration
+from .panel import COEVOLUTION_MIXED_10X60_PROTOCOL, COEVOLUTION_PROTOCOLS, V5_METHOD, MEMORY_PROTOCOLS, V6_PROTOCOL, STORAGE_EVOLUTION_PROTOCOLS, SEQUENTIAL_PROTOCOLS, save_registration
 from .roles import INITIAL_STRATEGY, Roles
 
 
@@ -47,7 +47,8 @@ def _start_candidate_worker(root, cfg, tasks, phase, protocol, expected_native, 
         resources.callback(caps.close)
         native = Native(root / "native", tasks, tokenizer, cfg["model_fingerprint"],
                         base_url=cfg["base_url"], model_name=cfg["model_name"], capabilities=caps,
-                        protocol=protocol, runtime_root=layout, learning_archive=learning_archive)
+                        protocol=protocol, runtime_root=layout, learning_archive=learning_archive,
+                        actor_parameters=cfg.get("actor_parameters"))
         resources.callback(native.close)
         # The fingerprint covers the full task manifest, model and capability catalog.
         if native.fingerprint != expected_native:
@@ -59,6 +60,25 @@ def _start_candidate_worker(root, cfg, tasks, phase, protocol, expected_native, 
 def _evaluate_candidate(job_path, source, memory, tasks, seeds):
     _worker_native.set_job(job_path)
     return _worker_native.evaluate(source, memory, tasks, seeds)
+
+
+def _v6_evaluate_candidate(job, source, memory, tasks, seeds, stage):
+    from .v6_native import V6Native
+    return V6Native(_worker_native, _worker_native.learning_archive).evaluate(
+        source, memory, tasks, seeds, job=job, stage=stage)
+
+
+def _v6_evaluate_lane(source, memory, indexed, job, phase, request_hash):
+    from .v6_native import V6Native
+    return V6Native(_worker_native, _worker_native.learning_archive).run_lane(
+        source, memory, indexed, job, phase, request_hash)
+
+
+def _v6_prepare_candidate(stage, job_path, args):
+    from .v6_native import V6Native
+    native = V6Native(_worker_native, _worker_native.learning_archive)
+    method = native.prepare if stage == "preparation" else native.preflight
+    return method(*args, job=job_path)
 
 
 def _prepare_candidate(stage, job_path, args):
@@ -97,6 +117,21 @@ class SmokeAdapter(Roles):
 
 class CoevolutionAdapter(coevolution_roles.CoevolutionRolesMixin, SmokeAdapter):
     """Native evaluator with independently versioned diagnostic and proposal policies."""
+
+    def set_job(self, path):
+        path = Path(path)
+        root = self.root.parent / 'batch/jobs'
+        if getattr(self, 'protocol', None) == V6_PROTOCOL and (
+                any(path.is_relative_to(root / name) for name in
+                    ('plans', 'proposals', 'checks', 'self_decisions', 'self_revisions'))):
+            Roles.set_job(self, path)
+        else:
+            super().set_job(path)
+
+    def prepare_v6_isolated(self, stage, job_path, args):
+        if stage not in ("preparation", "preflight"):
+            raise ValueError("Unknown v6 candidate qualification stage")
+        return self.candidate_pool.submit(_v6_prepare_candidate, stage, job_path, args).result()
 
     def prepare_candidates(self, journal, prepared, records, original, mother_hash, memory, ledger):
         from .v5_preparation import prepare_unique
@@ -140,14 +175,18 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
     coevolving = manifest.get("protocol") in COEVOLUTION_PROTOCOLS
     if coevolving != (arm is not None) or (coevolving and arm not in coevolution_workflow.ARM_COMPONENTS):
         raise ValueError("The registered campaign protocol and experimental arm do not match")
-    if coevolving:
+    is_v6 = manifest.get("protocol") == V6_PROTOCOL
+    if is_v6:
+        from .v6_panel import validate_manifest
+        validate_manifest(manifest)
+    elif coevolving:
         from .coevolution_panel import validate_coevolution_manifest
         validate_coevolution_manifest(manifest)
     workers = cfg.get("candidate_workers", 1)
     if type(workers) is not int or workers < 1:
         raise ValueError("candidate_workers must be a positive integer")
     retain_parent = cfg.get("retain_parent_on_memory_tie", False)
-    if type(retain_parent) is not bool or (retain_parent and manifest["protocol"] not in V5_PROTOCOLS):
+    if type(retain_parent) is not bool or (retain_parent and manifest["protocol"] not in MEMORY_PROTOCOLS):
         raise ValueError("Retaining the parent on memory ties requires a v5 co-evolution protocol")
     from scripts.alma_feasibility import LEGACY, META
     if (file_hash(LEGACY / "downloads/alfworld-tw-0.4.2.zip") != manifest["games_sha256"]
@@ -185,7 +224,7 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
         dependencies["software"].update(coevolution_roles=file_hash(coevolution_roles.__file__),
                                         coevolution_workflow=file_hash(coevolution_workflow.__file__),
                                         reviewer_evidence=file_hash(reviewer_evidence.__file__))
-    if manifest["protocol"] in V5_PROTOCOLS:
+    if manifest["protocol"] in MEMORY_PROTOCOLS:
         from .v5_roles import V5_ROLE_SETTINGS
         from .v5_groups import STRICT_SELECTION_RULE
         dependencies["role_limits"] = {**dependencies["role_limits"], **V5_ROLE_SETTINGS}
@@ -201,19 +240,28 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
         dependencies["development_evidence_version"] = v5_role_facts.VERSION
         dependencies["role_output_contract"] = v5_self_role.ROLE_OUTPUT_CONTRACT
         dependencies["role_corrections_per_role_per_round"] = v5_self_role.ROLE_CORRECTIONS_PER_ROUND
-        dependencies["method"] = V5_METHOD[manifest["protocol"]]
+        dependencies["method"] = "evomemory-v6" if is_v6 else V5_METHOD[manifest["protocol"]]
         dependencies["selection_rule"] = STRICT_SELECTION_RULE
         package = Path(__file__).parent
         if manifest["protocol"] in STORAGE_EVOLUTION_PROTOCOLS:
             from phase1_codegen.roles import evolver as memory_author
             from phase1_codegen import hooks, memory, storage_budget
             from .v51_resource_repair import BRANCH_REPAIR_RULE
-            dependencies["storage_evolution"] = manifest["storage_evolution"]
+            from .v5_panel import storage_evolution_policy
+            dependencies["storage_evolution"] = storage_evolution_policy() if is_v6 else manifest["storage_evolution"]
             dependencies["storage_repair_rule"] = BRANCH_REPAIR_RULE
             dependencies["software"].update({m.__name__: file_hash(m.__file__)
                                              for m in (hooks, memory, storage_budget, memory_author)})
             dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v51_*.py"))})
         dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v5_*.py"))})
+        if is_v6:
+            from phase1_codegen import isolation, replay_worker
+            dependencies["software"].update({m.__name__: file_hash(m.__file__) for m in (isolation, replay_worker)})
+            dependencies["implementation_version"] = "evomemory-v6"
+            dependencies["v6_scheduling"] = {"native": "family-lanes-when-spare-workers",
+                                             "roles": "branch-and-component-parallel"}
+            dependencies["selection_rule"] = "screen_at_least_parent_confirm_strict_and_independent"
+            dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v6_*.py"))})
         if cfg.get("inquiry_mode"):
             dependencies["inquiry_mode"] = cfg["inquiry_mode"]
     if shared_evolution_memory:
@@ -228,7 +276,7 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
         cfg["model_catalog"] = caps.describe()
         native = Native(root / 'native', tasks, tokenizer, model_hash, base_url=cfg["base_url"],
                         model_name=cfg["model_name"], capabilities=caps, learning_archive=learning_archive,
-                        protocol=manifest["protocol"])
+                        protocol=manifest["protocol"], actor_parameters=cfg.get("actor_parameters"))
         resources.callback(native.close)
         dependencies.update(capability_fingerprint=caps.fingerprint, native_fingerprint=native.fingerprint)
         runtime = root / "runtime.json"
@@ -270,14 +318,14 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
         adapter_type = CoevolutionAdapter if coevolving else SmokeAdapter
         adapter = adapter_type(root, cfg, tokenizer, native, workflow.digest(registered))
         if coevolving:
-            adapter.v5_enabled = manifest["protocol"] in V5_PROTOCOLS
+            adapter.v5_enabled = manifest["protocol"] in MEMORY_PROTOCOLS
             adapter.development_facts = adapter.v5_enabled
             adapter.role_output_contract = registered.get("role_output_contract")
             adapter.retain_parent_on_memory_tie = retain_parent
             adapter.arm = arm
             adapter.protocol = manifest["protocol"]
-            adapter.inquiry_round_size = len(manifest["batches"][0]["learning"])
-            adapter.registered_batches = tuple(workflow.digest(batch) for batch in manifest["batches"])
+            adapter.inquiry_round_size = len(manifest["bootstrap"] if is_v6 else manifest["batches"][0]["learning"])
+            adapter.registered_batches = tuple(workflow.digest(batch) for batch in (manifest["rounds"] if is_v6 else manifest["batches"]))
         adapter.shared_evolution_memory = tuple(shared_evolution_memory)
         resources.callback(adapter.close)
         if workers > 1:

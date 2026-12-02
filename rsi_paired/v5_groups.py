@@ -1,4 +1,5 @@
 """Variable proposal groups and score-based selection for the v5 tournament."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 from .panel import STORAGE_EVOLUTION_PROTOCOLS, V51_REPAIR_LIMIT
@@ -99,7 +100,7 @@ def memory_selection(records, chosen, baselines, *, skipped=False, retain_parent
                 baseline_score=common["success_count"], delta=delta, reason=reason)
 
 
-def proposal_group(batch, prefix, policy, packet, phase):
+def proposal_group(batch, prefix, policy, packet, phase, *, slot_workers=1):
     """Bill each actual proposal, reuse the first source supplied by the plan,
     and allow at most one alternate on an exact-source collision.
     """
@@ -113,13 +114,22 @@ def proposal_group(batch, prefix, policy, packet, phase):
     if plan is not None:
         summary.update(status="submitted" if plan["hypotheses"] else "retained",
                        retain_reason=plan["retain_reason"], hypotheses=plan["hypotheses"])
-        for index, hypothesis in enumerate(plan["hypotheses"]):
+        def run_slot(item):
+            index, hypothesis = item
             name = prefix + str(index + 1)
             first = index == 0
-            rows[name] = branch.slot(
+            return name, branch.slot(
                 name, index, hypothesis, seed_source=plan["source"] if first else None,
                 spent=len(failures) if first else 0,
             )
+
+        items = list(enumerate(plan["hypotheses"]))
+        workers = min(slot_workers, len(items))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                rows = dict(executor.map(run_slot, items))
+        else:
+            rows = dict(map(run_slot, items))
     summary["initial"] = source_groups(rows, batch.original)
     batch.j.seal("groups/" + prefix + "/initial", rows)
     duplicates = set(summary["initial"]["parent_copies"]) | set(summary["initial"]["sibling_copies"])

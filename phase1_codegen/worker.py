@@ -17,7 +17,7 @@ from phase1_codegen.policy import (
     ITERATION_BUDGET, MAX_MODEL_CALLS, OUTPUT_BYTES, SAFE_CALLS, EXCEPTION_NAMES,
     capability_request, json_copy, validate_output, validate_request, validate_source,
 )
-from phase1_codegen.isolation import install_filter
+from phase1_codegen.isolation import install_filter, seccomp_library
 from phase1_codegen.behavior_diagnostics import ExecutionTrace, TraceTransformer
 
 
@@ -31,7 +31,7 @@ class TrustedTermination(BaseException):
     """A host/resource failure which generated data handlers cannot intercept."""
 
 
-def main():
+def main(*, ready_fd=None, library_name=None):
     raw = sys.stdin.buffer.read(INPUT_BYTES + 1)
     if len(raw) > INPUT_BYTES:
         raise ValueError('input byte budget')
@@ -90,16 +90,17 @@ def main():
     resource.setrlimit(resource.RLIMIT_AS, (128 * 1024 * 1024, 128 * 1024 * 1024))
     resource.setrlimit(resource.RLIMIT_FSIZE, (OUTPUT_BYTES, OUTPUT_BYTES))
     resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
-    install_filter()
+    install_filter(library_name)
     namespace = {'__builtins__': safe, '_bounded_iter': bounded_iter}
     if trace is not None:
         namespace.update(_diag_call=trace.call, _diag_value=trace.value,
                          _diag_condition=trace.condition, _diag_return=trace.returned,
                          _diag_locals=builtins.locals, _diag_iter=trace.iterate)
-    ready_fd = os.environ.get('EVOMEM_WORKER_READY_FD')
+    if ready_fd is None and 'EVOMEM_WORKER_READY_FD' in os.environ:
+        ready_fd = int(os.environ['EVOMEM_WORKER_READY_FD'])
     if ready_fd is not None:
-        os.write(int(ready_fd), b'R')
-        os.close(int(ready_fd))
+        os.write(ready_fd, b'R')
+        os.close(ready_fd)
     started_wall = time.monotonic()
     started_cpu = time.process_time()
     try:
@@ -133,10 +134,61 @@ def main():
     os._exit(0)
 
 
-if __name__ == '__main__':
+def run_event(**kwargs):
     try:
-        main()
+        main(**kwargs)
     except BaseException as exc:
         sys.stdout.write(json.dumps({'error': type(exc).__name__, 'message': str(exc)[:300]}))
         sys.stdout.flush()
         os._exit(2)
+
+
+def serve_replay(control_fd):
+    import errno
+    import signal
+    import socket
+
+    library_name = seccomp_library()
+    with socket.socket(fileno=control_fd) as control:
+        while True:
+            message, fds, flags, _ = socket.recv_fds(control, 1, 4)
+            if message == b'' and not fds:
+                return
+            if message != b'E' or len(fds) != 4 or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                raise RuntimeError('Invalid trusted replay launcher request')
+            pid = os.fork()
+            if pid == 0:
+                control.close()
+                for target, fd in enumerate(fds[:3]):
+                    os.dup2(fd, target)
+                    os.close(fd)
+                # Close any inherited descriptors besides the three streams and readiness pipe.
+                for fd in (int(name) for name in os.listdir('/proc/self/fd')):
+                    if fd > 2 and fd != fds[3]:
+                        try:
+                            os.close(fd)
+                        except OSError as exc:
+                            if exc.errno != errno.EBADF:
+                                raise
+                run_event(ready_fd=fds[3], library_name=library_name)
+            for fd in fds:
+                os.close(fd)
+            try:
+                pidfd = os.pidfd_open(pid)
+                try:
+                    socket.send_fds(control, [b'P'], [pidfd])
+                finally:
+                    os.close(pidfd)
+            except BaseException:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                raise
+            _, status = os.waitpid(pid, 0)
+            control.sendall(str(os.waitstatus_to_exitcode(status)).encode('ascii'))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--replay-fork-server':
+        serve_replay(int(sys.argv[2]))
+    else:
+        run_event()

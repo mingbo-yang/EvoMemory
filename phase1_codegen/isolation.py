@@ -3,8 +3,12 @@ import ctypes
 import ctypes.util
 
 
-def install_filter():
-    library=ctypes.CDLL(ctypes.util.find_library('seccomp') or 'libseccomp.so.2',use_errno=True)
+def seccomp_library():
+    return ctypes.util.find_library('seccomp') or 'libseccomp.so.2'
+
+
+def install_filter(library_name=None):
+    library=ctypes.CDLL(library_name or seccomp_library(),use_errno=True)
     library.seccomp_init.argtypes=[ctypes.c_uint32];library.seccomp_init.restype=ctypes.c_void_p
     library.seccomp_rule_add.argtypes=[ctypes.c_void_p,ctypes.c_uint32,ctypes.c_int,ctypes.c_uint]
     library.seccomp_syscall_resolve_name.argtypes=[ctypes.c_char_p];library.seccomp_syscall_resolve_name.restype=ctypes.c_int

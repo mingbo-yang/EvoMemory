@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -20,6 +21,8 @@ from .policy import (
     GeneratedBudgetExceeded, Rejected, capability_request, json_copy,
     validate_output, validate_request, validate_source,
 )
+
+from .replay_worker import launcher
 
 WORKER = Path(__file__).with_name('worker.py')
 TOTAL_GENERATED_CPU_SECONDS = 1.0
@@ -40,19 +43,27 @@ def _invoke_worker(request, timeout):
     if len(encoded) > INPUT_BYTES:
         raise Rejected('worker input byte budget exceeded')
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix='evomem-program-') as directory:
+    replay = launcher.get()
+    workspace = tempfile.TemporaryDirectory(prefix='evomem-program-') if replay is None else nullcontext(replay.workspace)
+    with workspace as directory:
         ready_read, ready_write = os.pipe()
         process = None
         try:
             with tempfile.TemporaryFile(dir=directory) as inp, tempfile.TemporaryFile(dir=directory) as out, tempfile.TemporaryFile(dir=directory) as err:
                 inp.write(encoded); inp.seek(0)
-                process = subprocess.Popen(
-                    [sys.executable, '-s', '-S', str(WORKER)], stdin=inp,
-                    stdout=out, stderr=err, cwd=directory, close_fds=True,
-                    pass_fds=(ready_write,), start_new_session=True,
-                    env={'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'PYTHONHASHSEED': '0',
-                         'EVOMEM_WORKER_READY_FD': str(ready_write)},
-                )
+                if replay is None:
+                    process = subprocess.Popen(
+                        [sys.executable, '-s', '-S', str(WORKER)], stdin=inp,
+                        stdout=out, stderr=err, cwd=directory, close_fds=True,
+                        pass_fds=(ready_write,), start_new_session=True,
+                        env={'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'PYTHONHASHSEED': '0',
+                             'EVOMEM_WORKER_READY_FD': str(ready_write)},
+                    )
+                else:
+                    try:
+                        process = replay.start(inp, out, err, ready_write)
+                    except (OSError, RuntimeError) as exc:
+                        raise WorkerStartupError('Trusted replay worker failed before readiness: ' + str(exc)) from exc
                 os.close(ready_write); ready_write = None
                 remaining = max(0., WORKER_BOOTSTRAP_WALL_SECONDS - (time.monotonic() - started))
                 available, _, _ = select.select([ready_read], [], [], remaining)
@@ -81,6 +92,10 @@ def _invoke_worker(request, timeout):
                 raw = out.read(OUTPUT_BYTES + 1)
                 err.seek(0)
                 error = err.read(500)
+        except OSError as exc:
+            if replay is None:
+                raise
+            raise RuntimeError('Trusted replay worker I/O failed: ' + str(exc)) from exc
         finally:
             os.close(ready_read)
             if ready_write is not None:

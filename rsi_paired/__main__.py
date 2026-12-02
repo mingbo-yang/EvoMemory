@@ -7,6 +7,12 @@ from pathlib import Path
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
+    for name in ("v6-arm", "v6-frozen"):
+        command = sub.add_parser(name, help="Run registered v6 evolution or its independent cold-start comparison")
+        command.add_argument("--manifest", type=Path, required=True)
+        command.add_argument("--model-config", type=Path, required=True)
+        command.add_argument("--out", type=Path, required=True)
+        command.add_argument("--arm", choices=("A", "B", "C", "D"), default="D")
     v5 = sub.add_parser("prepare-v5", help="Register the v5 method on an existing mixed task table")
     v5.add_argument("--storage-evolution", action="store_true",
                     help="Register the v5.1 protocol with evolvable family storage and measured-error repair")
@@ -149,6 +155,11 @@ def main(argv=None):
     os.environ.update(EVOMEMORY_BASE_URL=cfg["base_url"], EVOMEMORY_MODEL_NAME=cfg["model_name"],
                       EVOMEMORY_MODEL_PATH=cfg["tokenizer_path"],
                       EVOMEMORY_MODEL_MANIFEST=str(Path(cfg["checkpoint_manifest"]).resolve()))
+    if args.command in ("v6-arm", "v6-frozen"):
+        from .v6_workflow import run_arm, run_frozen
+        run = run_arm if args.command == "v6-arm" else run_frozen
+        run(args.out, cfg, manifest, args.arm)
+        return
     if args.command.startswith("coevolve-"):
         from .coevolution_campaign import run_arm, run_arm_stage, run_champion
         if args.command == "coevolve-arm":

@@ -2,7 +2,7 @@
 import ast
 import re
 
-from .workflow import ContractError, RoleInputError
+from .workflow import ContractError, RoleInputError, _read, digest
 
 ROLE_OUTPUT_CONTRACT = 'self-role-v2'
 ROLE_CORRECTIONS_PER_ROUND = 1
@@ -104,3 +104,35 @@ SOURCE_EDIT_GUIDE = (
     'permitted top-level helper definitions after propose. Omit source to keep the exact current code, or '
     'omit prompt to keep the exact current prompt. Change both only when needed.'
 )
+
+
+def role_job(journal, adapter, kind, role, binding, callback):
+    """Journal the effective result, first model output and any single shared correction separately."""
+    job = f"{kind}/{role}"
+    if getattr(adapter, "role_output_contract", None) != ROLE_OUTPUT_CONTRACT:
+        return journal.job(job, binding, lambda: callback(None))
+
+    def execute(error):
+        try:
+            return callback(error)
+        except ContractError as exc:
+            if getattr(adapter, "role_response_received", True) is False:
+                raise RoleInputError(str(exc), draft=exc.draft) from exc
+            raise
+
+    def run():
+        first = "role_outputs/" + job
+        try:
+            return journal.job(first, binding, lambda: execute(None))
+        except RoleInputError:
+            raise
+        except ContractError as exc:
+            if (kind == "self_revisions"
+                    and (journal.root / "jobs/role_corrections" / role / "self_decisions").exists()):
+                raise
+            failure = _read(journal.root / "jobs" / first / "result.json")["outcome"]
+            reason = correction_reason(str(exc))
+            repair_binding = [job, binding, digest(failure), reason]
+            return journal.job(f"role_corrections/{role}/{kind}", repair_binding, lambda: execute(reason))
+
+    return journal.job(job, binding, run)

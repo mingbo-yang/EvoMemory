@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evomemory-research"
-version = "5.4.1"
+version = "6.0.0"
 description = "Code evolution of agent memory mechanisms with structured evolution experience"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -55,6 +55,7 @@ testpaths = [
   "tests/test_mixed_panel.py",
   "tests/test_coevolution_mixed_native.py",
   "tests/test_rsi_mixed_roles.py",
+  "tests/test_v6_*.py",
   "tests/test_coevolution_workflow.py",
   "tests/test_rsi_coevolution_roles.py",
   "tests/test_reviewer_evidence.py",

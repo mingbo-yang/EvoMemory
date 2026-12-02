@@ -32,10 +32,14 @@ def file_hash(path):
 
 
 def totals(rows):
-    rows = list(rows)
-    return dict(requests=len(rows), prompt_tokens=sum((r.get("prompt_tokens") or 0) for r in rows),
-                completion_tokens=sum((r.get("completion_tokens") or 0) for r in rows),
-                missing_usage=sum(r.get("prompt_tokens") is None or r.get("completion_tokens") is None for r in rows))
+    counts = dict(requests=0, prompt_tokens=0, completion_tokens=0, missing_usage=0)
+    for row in rows:
+        prompt, completion = row.get("prompt_tokens"), row.get("completion_tokens")
+        counts["requests"] += 1
+        counts["prompt_tokens"] += prompt or 0
+        counts["completion_tokens"] += completion or 0
+        counts["missing_usage"] += prompt is None or completion is None
+    return counts
 
 
 class Audit:
@@ -59,6 +63,7 @@ class Audit:
         self.native_fingerprint = None
         self.report = dict(status="partial", findings=self.errors, slots=self.slots, scores={}, costs={},
                            coverage={}, unresolved_jobs=[], barrier={})
+        self.streaming_protocol = False
         self.real = (root / "runtime.json").exists()
         self.is_mixed = False
 
@@ -185,11 +190,21 @@ class Audit:
         # Native stores an absolute job path. Preserve identity after copying a complete run elsewhere.
         job_path = Path(binding["job"])
         parts = job_path.parts
-        if not (job_path.is_absolute() and len(parts) >= 6 and parts[-5:-3] == ("batch", "jobs")
-                and parts[-1] == "private" and parts[-3] in ("learning", "evaluation")):
-            raise ValueError("Unexpected native job path")
-        self.native_origins.add(job_path.parents[4])
-        key = ("/".join(parts[-3:-1]), binding["index"])
+        if self.streaming_protocol:
+            jobs = self.batch / "jobs"
+            relative = job_path.relative_to(jobs)
+            if (relative.parts != ("bootstrap", "private") and
+                    not (len(relative.parts) == 3 and relative.parts[0] in ("screen", "revalidation")
+                         and re.fullmatch(r"[0-9a-f]{64}", relative.parts[1]) and relative.parts[2] == "private")):
+                raise ValueError("Unexpected streaming native job path")
+            self.native_origins.add(self.root)
+            key = (str(relative.parent), binding["index"])
+        else:
+            if not (job_path.is_absolute() and len(parts) >= 6 and parts[-5:-3] == ("batch", "jobs")
+                    and parts[-1] == "private" and parts[-3] in ("learning", "evaluation")):
+                raise ValueError("Unexpected native job path")
+            self.native_origins.add(job_path.parents[4])
+            key = ("/".join(parts[-3:-1]), binding["index"])
         if blocked:
             from .native import learning_failure_evidence
             self.learning_failures[key] = learning_failure_evidence(path.parent, result)

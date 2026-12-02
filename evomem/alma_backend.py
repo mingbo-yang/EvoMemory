@@ -17,6 +17,26 @@ CONTEXT=ContextVar('phase1_alma_episode',default=None)
 ACTOR_PARAMETERS=dict(temperature=0,top_p=1,max_tokens=512,
                       chat_template_kwargs={'enable_thinking':False})
 ALFWORLD_ACTOR_PARAMETERS = {**ACTOR_PARAMETERS, 'stop': ['\n']}
+INKLING_MODEL_NAME = 'inkling-2-mini-local'
+
+
+def alfworld_actor_parameters(model_name, overrides=None):
+    if model_name != INKLING_MODEL_NAME:
+        return ALFWORLD_ACTOR_PARAMETERS
+    # A newline stop also stops Inkling's reasoning before the action.
+    parameters = dict(ACTOR_PARAMETERS, max_tokens=1024, thinking_token_budget=512)
+    if overrides is None:
+        return parameters
+    if not isinstance(overrides, dict):
+        raise ValueError('Inkling Actor parameters must be a dictionary')
+    completion = overrides.get('max_tokens', parameters['max_tokens'])
+    thinking = overrides.get('thinking_token_budget', parameters['thinking_token_budget'])
+    if type(completion) is not int or type(thinking) is not int or not 0 < thinking < completion:
+        raise ValueError('Inkling reasoning must leave room within the completion budget')
+    parameters.update(max_tokens=completion, thinking_token_budget=thinking)
+    if any(key not in parameters or parameters[key] != value for key, value in overrides.items()):
+        raise ValueError('Inkling Actor overrides may only change generation budgets')
+    return parameters
 
 ALFWORLD_ACTION_POLICY = (
     "Complete the household task described in the observations. "
@@ -89,9 +109,10 @@ class EvolvableMemoryStore:
 
 
 class ALMARunner:
-    def __init__(self,llm,tokenizer,ledger,selected_tasks,concurrency=2):
+    def __init__(self,llm,tokenizer,ledger,selected_tasks,concurrency=2,*,actor_parameters=None):
         from scripts.alma_feasibility import stage, VENDOR
         self.llm=llm;self.tokenizer=tokenizer;self.ledger=Path(ledger);self.concurrency=concurrency
+        self.actor_parameters = alfworld_actor_parameters(llm.model_name, actor_parameters)
         self.layout,_=stage(selected_tasks)
         from workflows.agent_workflow import Agent_Workflow
         from agents.base import init_global_tracker
@@ -111,7 +132,7 @@ class ALMARunner:
                 if body.get('model')!=owner.llm.model_name: raise ValueError('unexpected actor model')
                 if 'response_format' in body: raise ValueError('ALMA actor must retain raw action output')
                 step=sum(m['role']=='user' for m in body['messages'])-1
-                body.update(ALFWORLD_ACTOR_PARAMETERS,seed=ctx['model_seed']+step)
+                body.update(owner.actor_parameters,seed=ctx['model_seed']+step)
                 rejected=context_limit_response(request,body,tokenizer=owner.tokenizer,
                     context=ctx,ledger=owner.ledger,model=owner.llm)
                 if rejected is not None: return rejected

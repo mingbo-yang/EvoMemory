@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import json
@@ -11,6 +12,7 @@ import tokenize
 import time
 from itertools import zip_longest
 from pathlib import Path
+from threading import Lock, local
 
 from evomem.common import append, dumps, write
 from evomem.memory import rank
@@ -673,11 +675,16 @@ def _review_findings(response, evidence):
     if set(response) != fields or not isinstance(findings, list) or not 1 <= len(findings) <= 8:
         raise ContractError('Reviewer must return one to eight findings')
     reviewed = []
-    for finding in findings:
+    for index, finding in enumerate(findings, 1):
         expected = {'evidence_ids', 'judgment', 'observation'}
         if facts is not None and isinstance(finding, dict):
             from .v5_role_facts import check_finding
-            check_finding(finding, evidence)
+            try:
+                check_finding(finding, evidence)
+            except ContractError as exc:
+                if isinstance(exc.draft, dict) and 'citation_mismatch' in exc.draft:
+                    exc.draft['citation_mismatch']['finding_number'] = index
+                raise
             expected.add('fact_ids')
         if facts is not None and isinstance(finding, dict) and 'interpretation' in finding:
             # Existing downstream claim-audit records use the name observation.
@@ -754,6 +761,11 @@ class Roles:
     """
     role_settings = ROLE_SETTINGS
 
+    class _Job(local):
+        path = None
+        attempt = 1
+        response_received = False
+
     def __init__(self, root, model_config, *, tokenizer=None, transport=None):
         self.root = Path(root) / 'roles'
         self.config = dict(model_config)
@@ -764,8 +776,8 @@ class Roles:
         self.shared_evolution_memory = ()
         self.seed = int(self.config.get('seed', 42))
         self.transport = transport
-        self._job = None
-        self._attempt = 1
+        self._job = self._Job()
+        self._token_lock = Lock()
         if transport is None:
             self.client = LocalLLM(self.tokens, self.root / 'role_costs.jsonl', self.identity,
                                    self.config['base_url'], model_name=self.model)
@@ -776,9 +788,17 @@ class Roles:
         location = Path(path)
         # On an infrastructure retry first reuse a complete prior response. An
         # unresolved previous send is preserved and the host budgets one new send.
-        self._job = location.relative_to(self.root.parent).as_posix()
-        self.role_response_received = False
-        self._attempt = max(1, len(list(location.parent.glob('attempt-*.json'))))
+        self._job.path = location.relative_to(self.root.parent).as_posix()
+        self._job.response_received = False
+        self._job.attempt = max(1, len(list(location.parent.glob('attempt-*.json'))))
+
+    @property
+    def role_response_received(self):
+        return self._job.response_received
+
+    def _count_role_tokens(self, text):
+        with self._token_lock:
+            return self.tokens.count(text)
 
     def close(self):
         if self.transport is None:
@@ -787,25 +807,32 @@ class Roles:
     def _call(self, role, system, user, seed, *, policy_hash=None):
         messages = _messages(system, user)
         temp, limit = (self.role_settings[role] if role in self.role_settings else self.v5_role_settings[role])
-        n = self.tokens.chat_count(messages)
-        if (n + limit > self.context and role in ('propose', 'plan_group') and user.get('own_contract_error')
-                and isinstance(user.get('own_draft'), str) and user['own_draft']):
-            fitted = _fit_draft(system, user, self.tokens, self.context - limit)
-            if fitted:
-                messages, n = fitted
-            elif self.tokens.chat_count(_messages(system, dict(user, own_draft=None))) + limit <= self.context:
-                raise ContractError('Previous draft and its provenance do not fit the registered repair context')
+        with self._token_lock:
+            n = self.tokens.chat_count(messages)
+            if (n + limit > self.context and role in ('propose', 'plan_group') and user.get('own_contract_error')
+                    and isinstance(user.get('own_draft'), str) and user['own_draft']):
+                fitted = _fit_draft(system, user, self.tokens, self.context - limit)
+                if fitted:
+                    messages, n = fitted
+                elif self.tokens.chat_count(_messages(system, dict(user, own_draft=None))) + limit <= self.context:
+                    raise ContractError('Previous draft and its provenance do not fit the registered repair context')
         full_window = v5_self_role.applies(role, user)
         if full_window:
             limit = v5_self_role.output_allowance(role, self.context, n, limit, correction=bool(user.get('prior_format_error')))
         if n + limit > self.context:
-            if role == 'propose' and (self._job or '').startswith('batch/jobs/storage_repairs/'):
+            if role == 'propose' and (self._job.path or '').startswith('batch/jobs/storage_repairs/'):
                 raise ContractError(f'Previous draft and its provenance do not fit the registered storage repair '
                                     f'context ({n} input + {limit} reserved > {self.context})')
             raise ValueError(f'{role} input requires {n} tokens with {limit} reserved; limit {self.context}')
         request = dict(model=self.model, messages=messages, temperature=temp, top_p=1, max_tokens=limit,
                        seed=seed, response_format=_format(role, user),
                        chat_template_kwargs={'enable_thinking': False})
+        from evomem.alma_backend import INKLING_MODEL_NAME, alfworld_actor_parameters
+        if self.model == INKLING_MODEL_NAME:
+            budget = alfworld_actor_parameters(self.model, self.config.get('actor_parameters'))['thinking_token_budget']
+            if budget >= limit:
+                raise ValueError('Inkling role reasoning budget must leave room for structured output')
+            request['thinking_token_budget'] = budget
         # The registered Qwen27B service decodes its role schema from the first output token.
         if self.model == 'qwen3.8-27b-local' or 'include_reasoning' in self.config:
             include_reasoning = self.config.get('include_reasoning', False)
@@ -814,23 +841,23 @@ class Roles:
             request['include_reasoning'] = include_reasoning
         public = user.get('public_evidence')
         public_hash = digest(public) if public is not None else None
-        key = digest(dict(role=role, job=self._job, model_fingerprint=self.identity, policy_hash=policy_hash, request=request))
+        key = digest(dict(role=role, job=self._job.path, model_fingerprint=self.identity, policy_hash=policy_hash, request=request))
         out = self.root / 'requests' / key
         out.mkdir(parents=True, exist_ok=True)
         path = out / 'response.json'
         if not path.exists():
             # An intent left by an unknown remote call must never be silently repeated.
-            intent = out / ('intent.json' if self._attempt == 1 else f'intent-retry-{self._attempt}.json')
+            intent = out / ('intent.json' if self._job.attempt == 1 else f'intent-retry-{self._job.attempt}.json')
             if intent.exists():
                 raise RuntimeError(f'Unresolved {role} request {key}; examine the original receipt before recovery')
             started = time.time()
             intent_data = dict(request=request, requested_at=started, policy_hash=policy_hash,
                                model_fingerprint=self.identity, public_hash=public_hash, role=role)
             if full_window:
-                intent_data.update(local_prompt_tokens=n, job=self._job)
-            if (self._job or '').startswith(('batch/jobs/plans/', 'batch/jobs/proposals/',
+                intent_data.update(local_prompt_tokens=n, job=self._job.path)
+            if (self._job.path or '').startswith(('batch/jobs/plans/', 'batch/jobs/proposals/',
                                              'batch/jobs/storage_repairs/')):
-                intent_data['job'] = self._job
+                intent_data['job'] = self._job.path
             write(intent, intent_data)
             try:
                 if self.transport is None:
@@ -855,7 +882,7 @@ class Roles:
         else:
             result = json.loads(path.read_text())
         if full_window:
-            self.role_response_received = True
+            self._job.response_received = True
         try:
             decoded = decode_role_response(result, self.model)
             from .v5_role_facts import validate_response
@@ -868,6 +895,10 @@ class Roles:
             receipt = dict(request_key=key, response_hash=digest(result),
                            output_hash=digest(result['choices'][0]['message'].get('content')),
                            displayed_evidence_hash=_displayed_hash(user))
+            from .panel import V6_PROTOCOL
+            if (role == 'diagnose' and getattr(self, 'protocol', None) == V6_PROTOCOL
+                    and isinstance(exc.draft, dict) and 'citation_mismatch' in exc.draft):
+                receipt['citation_mismatch'] = exc.draft['citation_mismatch']
             raise ReviewOutputError(str(exc), draft=receipt) from exc
         return decoded, public_hash
 
@@ -883,7 +914,13 @@ class Roles:
             limit -= 768
         # Meta feedback can be corrected once against the identical displayed
         # evidence. Reserve the bounded correction receipt on both attempts.
-        if 'meta.retained' in evidence:
+        from .panel import V6_PROTOCOL
+        v6_diagnosis = role == 'diagnose' and getattr(self, 'protocol', None) == V6_PROTOCOL
+        if v6_diagnosis:
+            system += ('\nWhen citing a displayed inquiry success or failure, use the record_fact_ids on that case '
+                       'in the finding.fact_ids. These identify its exact episode. Family score IDs measure group totals. '
+                       'Use checked_facts separately for readings of the scoped fact table.')
+        if 'meta.retained' in evidence or v6_diagnosis:
             limit -= 1024
         if getattr(self, 'mixed_families', False):
             system += '\n' + self.mixed_review_instruction
@@ -943,6 +980,10 @@ class Roles:
             if receipt['displayed_evidence_hash'] != evidence_hash:
                 raise ValueError('A format correction must use the original displayed Reviewer evidence')
             body['format_correction'] = correction
+            if v6_diagnosis:
+                system += ('\nCorrect the format or citation error from your prior response on this same evidence. '
+                           'If previous_response.citation_mismatch is present, inspect its finding_number, supplied '
+                           'fact IDs and verified_fact_ids_by_evidence. Select a matching ID for the cited evidence.')
         if focus:
             system += ('\nDiagnostic focus for this search, subordinate to the fixed evidence and '
                        'reporting rules above:\n' + focus)
@@ -1212,7 +1253,7 @@ class Roles:
         A data-dependent algorithm fault is not grounds for a scoring-free repair.
         Only output validation errors recognized from the isolated worker qualify.
         """
-        from .panel import STORAGE_EVOLUTION_PROTOCOLS, V5_PROTOCOLS
+        from .panel import STORAGE_EVOLUTION_PROTOCOLS, MEMORY_PROTOCOLS
         from phase1_codegen.alfworld_goal import GOAL_CONTRACT, bind_opening_goal
         from phase1_codegen.memory import canonical
         from phase1_codegen.storage_budget import STORAGE_VERSION, family_capacity, storage_budget
@@ -1230,7 +1271,7 @@ class Roles:
         if variable_storage:
             fields.update(family='cool', storage_budget_version=STORAGE_VERSION)
         start = {'visible': visible}
-        if getattr(self, 'protocol', None) in V5_PROTOCOLS:
+        if getattr(self, 'protocol', None) in MEMORY_PROTOCOLS:
             fields['alfworld_goal_contract'] = GOAL_CONTRACT
             visible = {'obs': 'Your task is to: cool the synthetic item.', 'actions_list': ['look']}
             start = {'visible': visible, 'step': 0}
@@ -1242,7 +1283,9 @@ class Roles:
         state, session = {}, {}
         for kind, event in steps:
             if variable_storage:
-                event['storage_budget'] = storage_budget(capacity, self.tokens.count(canonical(state)))
+                with getattr(self, "_token_lock", nullcontext()):
+                    state_tokens = self.tokens.count(canonical(state))
+                event['storage_budget'] = storage_budget(capacity, state_tokens)
             try:
                 result = program.run('event', state, dict(event, type=kind, session=session,
                     budget_remaining={'model_calls': 8, 'generated_cpu_seconds': 20,

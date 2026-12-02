@@ -3,7 +3,7 @@ from copy import deepcopy
 
 from . import v5_inquiry, v5_roles, v5_self_role
 from .panel import STORAGE_EVOLUTION_PROTOCOLS
-from .workflow import ContractError, RoleInputError, _Batch, _check_policy, _choose, _read, _review_records, digest
+from .workflow import ContractError, _Batch, _check_policy, _choose, _read, _review_records, digest
 
 
 ARM_COMPONENTS = {"A": (), "B": ("reviewer",), "C": ("evolver",), "D": ("reviewer", "evolver")}
@@ -116,35 +116,7 @@ class CoevolutionBatch(_Batch):
         return self.api.propose_slot(deepcopy(policy), self.original, deepcopy(packet), seed, previous, error, index)
 
     def _role_job(self, kind, role, binding, callback):
-        """Journal the effective result, first model output and any single shared correction separately."""
-        job = f"{kind}/{role}"
-        if getattr(self.api, "role_output_contract", None) != v5_self_role.ROLE_OUTPUT_CONTRACT:
-            return self.j.job(job, binding, lambda: callback(None))
-
-        def execute(error):
-            try:
-                return callback(error)
-            except ContractError as exc:
-                if getattr(self.api, "role_response_received", True) is False:
-                    raise RoleInputError(str(exc), draft=exc.draft) from exc
-                raise
-
-        def run():
-            first = "role_outputs/" + job
-            try:
-                return self.j.job(first, binding, lambda: execute(None))
-            except RoleInputError:
-                raise
-            except ContractError as exc:
-                if (kind == "self_revisions"
-                        and (self.j.root / "jobs/role_corrections" / role / "self_decisions").exists()):
-                    raise
-                failure = _read(self.j.root / "jobs" / first / "result.json")["outcome"]
-                reason = v5_self_role.correction_reason(str(exc))
-                repair_binding = [job, binding, digest(failure), reason]
-                return self.j.job(f"role_corrections/{role}/{kind}", repair_binding, lambda: execute(reason))
-
-        return self.j.job(job, binding, run)
+        return v5_self_role.role_job(self.j, self.api, kind, role, binding, callback)
 
     def _decision(self, shared, attempt, prior_error):
         decisions = {}

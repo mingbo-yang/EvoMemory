@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import sys
 
-from evomem.alma_backend import ALFWORLD_ACTOR_PARAMETERS, ALMARunner, experience
+from evomem.alma_backend import ALMARunner, experience
 from evomem.common import BASE_URL, MODEL_NAME, ROOT, RUN as OLD, append, digest, file_hash, write
 from .outcomes import reported_score
 from .memory import CodeMemory
@@ -276,7 +276,7 @@ class NativeEvaluator:
     step_limit = 30
 
     def __init__(self, root, tasks, tokenizer, model_fingerprint, context=None, *, capabilities=None,
-                 base_url=BASE_URL, model_name=MODEL_NAME):
+                 base_url=BASE_URL, model_name=MODEL_NAME, actor_parameters=None):
         import scripts.alma_feasibility as dependency
         from .local_service import make_local_llm
 
@@ -300,7 +300,8 @@ class NativeEvaluator:
         prior_stage, prior_directory = dependency.stage, Path.cwd()
         try:
             dependency.stage = stage.stage
-            self.runner = CodeALMARunner(self.llm, tokenizer, self.ledger, self.tasks)
+            self.runner = CodeALMARunner(self.llm, tokenizer, self.ledger, self.tasks,
+                                         actor_parameters=actor_parameters)
             for task in self.tasks:
                 staged_game = self.runner.layout / 'data/alfworld' / task['archive_member']
                 if file_hash(staged_game) != task['game_sha256']:
@@ -320,7 +321,7 @@ class NativeEvaluator:
             own_files.append('alfworld_goal.py')
         provenance = dict(
             environment='alfworld',
-            actor_parameters=ALFWORLD_ACTOR_PARAMETERS,
+            actor_parameters=self.runner.actor_parameters,
             model_fingerprint=model_fingerprint,
             model_name=model_name,
             model_endpoint=base_url,

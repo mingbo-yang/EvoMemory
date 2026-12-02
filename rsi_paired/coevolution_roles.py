@@ -363,17 +363,18 @@ class CoevolutionRolesMixin:
             evidence['fixed.primary_review'] = primary_review
         return self._diagnose_policy(reviewer, evidence)
 
-    def _diagnose_policy(self, reviewer, evidence):
+    def _diagnose_policy(self, reviewer, evidence, *, correction=None):
         if getattr(self, 'development_facts', False):
             rows = [row for key, row in evidence.items() if key.startswith('learning.')]
             panels = {'learning': _learning_counts(rows)}
             panels.update({key: _learning_counts(row['evaluation']) for key, row in evidence.items()
                            if key.startswith('primary.') and 'evaluation' in row})
             phase = 'paired_diagnosis' if any(k.startswith('primary.') for k in evidence) else 'primary_diagnosis'
-            evidence = dict(evidence, development_evidence=v5_role_facts.build_facts(
-                phase, digest(evidence), panels, rows))
-        focus = _reviewer_focus(reviewer, self.tokens.count)
-        result = self._review('diagnose', evidence, focus=focus, policy_hash=digest(reviewer))
+            from .panel import V6_PROTOCOL
+            evidence = v5_role_facts.diagnosis_facts(
+                phase, evidence, panels, rows, bind_inquiry=getattr(self, 'protocol', None) == V6_PROTOCOL)
+        focus = _reviewer_focus(reviewer, self._count_role_tokens)
+        result = self._review('diagnose', evidence, correction, focus=focus, policy_hash=digest(reviewer))
         result['raw_evidence_hash'] = digest(evidence)
         return result
 
@@ -423,7 +424,7 @@ class CoevolutionRolesMixin:
 
     def _reflection(self, component, policy, packet, phase):
         if component == 'reviewer':
-            guidance = _reviewer_focus(policy, self.tokens.count)
+            guidance = _reviewer_focus(policy, self._count_role_tokens)
             scope = ('Review your own diagnosis against the verified memory delivery, subsequent actions, '
                      'environment feedback, and which hypotheses the candidates actually tested. '
                      'Distinguish evidence of a diagnostic mistake from an inconclusive intervention.')
@@ -528,7 +529,7 @@ class CoevolutionRolesMixin:
             revision, _ = self._call('revise', instruction, user, self.seed, policy_hash=digest(policy))
         else:
             raise ValueError('Unknown self-revising component')
-        return self.admit_revision(component, policy, packet, revision, edit_contract, self.tokens.count)
+        return self.admit_revision(component, policy, packet, revision, edit_contract, self._count_role_tokens)
 
     @classmethod
     def admit_revision(cls, component, policy, packet, revision, edit_contract, count_tokens):

@@ -25,6 +25,14 @@ from tests.core import test_hook_adapter as hook_fixture
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_inkling_actor_does_not_end_at_reasoning_newline():
+    parameters = alma_backend.alfworld_actor_parameters(alma_backend.INKLING_MODEL_NAME)
+    assert "stop" not in parameters
+    assert parameters["max_tokens"] == 1024
+    assert parameters["thinking_token_budget"] == 512
+    assert alma_backend.alfworld_actor_parameters("other")["stop"] == ["\n"]
+
+
 class FixedTokenizer:
     def __init__(self, tokens):
         self.tokens, self.calls = tokens, 0
@@ -80,6 +88,7 @@ class ActorContextBoundaryTests(unittest.IsolatedAsyncioTestCase):
             async def aclose(self): pass
         with tempfile.TemporaryDirectory() as temporary:
             owner = types.SimpleNamespace(tokenizer=FixedTokenizer(tokens),
+                actor_parameters=alma_backend.ALFWORLD_ACTOR_PARAMETERS,
                 ledger=Path(temporary)/'actor.jsonl',
                 task_instructions={'treasure_hunter':'fixed instructions'},
                 llm=types.SimpleNamespace(base='http://never-network/v1',

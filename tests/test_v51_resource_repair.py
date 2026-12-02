@@ -238,7 +238,7 @@ def test_unfittable_storage_repair_envelope_does_not_send(tmp_path, draw, draft,
     from tests.test_rsi_roles import roles
     model, calls = roles(tmp_path, {})
     model.context = 8
-    model._job = f'batch/jobs/storage_repairs/fixture/{draw}/private'
+    model.set_job(tmp_path / f'batch/jobs/storage_repairs/fixture/{draw}/private')
     with pytest.raises(ContractError, match='Previous draft and its provenance do not fit'):
         model._call('propose','test source',dict(public_evidence={'context': 'x'*400},
                     own_contract_error=error, own_draft=draft),11)

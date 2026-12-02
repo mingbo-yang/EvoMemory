@@ -18,7 +18,7 @@ FACT_GUIDE = (
 CHECK_LIMIT = 3
 
 
-def build_facts(phase, binding, panels, learning):
+def build_facts(phase, binding, panels, learning, *, inquiry_cases=()):
     """All panel counts; one actual success and failure per family from the supplied learning window."""
     scores, samples = {}, {}
     for label, counts in sorted(panels.items()):
@@ -38,6 +38,19 @@ def build_facts(phase, binding, panels, learning):
             samples[family, score] = dict(family=family, task_id=row['task_id'], score=score,
                                           episode_hash=row['episode_hash'])
     records = [samples[key] for key in sorted(samples)]
+    # The v6 host selects these cases directly from verified completed ledger
+    # rows. A goal-matched success need not be the latest family success sampled above.
+    by_episode = {row['episode_hash']: row for row in records}
+    for case in inquiry_cases:
+        record = {k: case[k] for k in ('family', 'task_id', 'episode_hash', 'score')}
+        if record['score'] not in (0, 1) or not record['episode_hash']:
+            raise ValueError('Inquiry facts require a scored development episode')
+        record['score'] = int(record['score'])
+        existing = by_episode.setdefault(record['episode_hash'], record)
+        if existing != record:
+            raise ValueError('One development episode has inconsistent measured facts')
+        if existing is record:
+            records.append(record)
     scope = digest([VERSION, phase, binding, scores, records])
     prefix = scope[:16]
     for index, row in enumerate(r for group in scores.values() for r in group.values()):
@@ -78,29 +91,50 @@ def checks_schema(facts):
                 items=dict(type='object', properties=fields, required=list(fields), additionalProperties=False))
 
 
+def _inquiry_case(citation):
+    return citation.startswith('inquiry.') and citation.endswith(('.success', '.failure'))
+
+
+def cited_fact_ids(cite, evidence, facts):
+    """Fact readings eligible for this displayed citation, under the existing v5 gate."""
+    if cite.startswith('learning.'):
+        family = cite.removeprefix('learning.')
+        return [k for k, row in quotes(facts).items() if row['family'] == family]
+    if _inquiry_case(cite):
+        episode = evidence.get(cite, {}).get('episode_hash')
+        return [row['id'] for row in facts['records'] if row['episode_hash'] == episode]
+    return [row['id'] for row in facts['family_scores'].get(cite, {}).values()]
+
+
+def diagnosis_facts(phase, evidence, panels, rows, *, bind_inquiry):
+    cases = {key: case for key, case in evidence.items() if _inquiry_case(key)} if bind_inquiry else {}
+    facts = build_facts(phase, digest(evidence), panels, rows, inquiry_cases=cases.values())
+    annotated = dict(evidence, development_evidence=facts)
+    for ref, case in cases.items():
+        ids = cited_fact_ids(ref, evidence, facts)
+        if len(ids) != 1:
+            raise ValueError('A displayed inquiry case must bind exactly one verified episode reading')
+        annotated[ref] = dict(case, record_fact_ids=ids)
+    return annotated
+
+
 def check_finding(finding, evidence):
     facts = evidence['development_evidence']
     available = quotes(facts)
     ids = finding.get('fact_ids')
     if not isinstance(ids, list) or len(ids) > 2 or any(not isinstance(i, str) or i not in available for i in ids):
         raise ContractError('Diagnostic finding references an unknown development fact')
-    relevant = set()
     if not isinstance(finding.get('evidence_ids'), list):
         raise ContractError('Invalid diagnostic evidence citations')
+    eligible = {}
     for cite in finding['evidence_ids']:
         if not isinstance(cite, str):
             raise ContractError('Invalid diagnostic evidence citation')
-        if cite.startswith('learning.'):
-            family = cite.removeprefix('learning.')
-            relevant.update(k for k, row in available.items() if row['family'] == family)
-        elif cite.startswith('inquiry.') and cite.endswith(('.success', '.failure')):
-            displayed = evidence.get(cite, {})
-            relevant.update(row['id'] for row in facts['records']
-                            if row['episode_hash'] == displayed.get('episode_hash'))
-        elif cite in facts['family_scores']:
-            relevant.update(row['id'] for row in facts['family_scores'][cite].values())
+        eligible[cite] = cited_fact_ids(cite, evidence, facts)
+    relevant = {key for values in eligible.values() for key in values}
     if relevant and not relevant.intersection(ids):
-        raise ContractError('Diagnostic finding needs a measured fact matching its cited family or development record')
+        raise ContractError('Diagnostic finding needs a measured fact matching its cited family or development record',
+                            draft=dict(citation_mismatch=dict(provided_fact_ids=ids, verified_fact_ids_by_evidence=eligible)))
 
 
 _WITNESS_REF = re.compile(r"\b(?:learning|primary|meta)\.[\w]+/\d+/\d+\b")

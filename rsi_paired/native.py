@@ -18,8 +18,8 @@ from phase1_codegen.outcomes import candidate_hook_failure
 from phase1_codegen.policy import Rejected
 from phase1_codegen.program import BASELINE_SOURCE, Program, WorkerStartupError
 from . import witness
-from .panel import MIXED_PROTOCOLS, NATIVE_PAIRED_PROTOCOLS, STORAGE_EVOLUTION_PROTOCOLS, V5_PROTOCOLS
-from .workflow import LearningMechanismError, PROTOCOL, _sync_directory, _write
+from .panel import MIXED_PROTOCOLS, NATIVE_PAIRED_PROTOCOLS, STORAGE_EVOLUTION_PROTOCOLS, MEMORY_PROTOCOLS
+from .workflow import LearningMechanismError, PROTOCOL, _read, _sync_directory, _write
 
 
 def _wire(episode):
@@ -141,7 +141,7 @@ class Native:
     """Each public bank is a mapping from family to a validated, exact-program snapshot."""
 
     def __init__(self, root, tasks, tokenizer, model_fingerprint, *, base_url, model_name, capabilities=None,
-                 learning_archive=None, protocol=PROTOCOL, runtime_root=None):
+                 learning_archive=None, protocol=PROTOCOL, runtime_root=None, actor_parameters=None):
         if protocol not in (PROTOCOL, *NATIVE_PAIRED_PROTOCOLS):
             raise ValueError("Unknown ALFWorld evaluation protocol")
         self.root = Path(root).resolve()
@@ -151,17 +151,18 @@ class Native:
         self.protocol = protocol
         self.learning_archive = Path(learning_archive) if learning_archive is not None else self.root / "learning"
         environment_context = {'environment': 'alfworld', 'memory_scope': 'family'}
-        if protocol in V5_PROTOCOLS:
+        if protocol in MEMORY_PROTOCOLS:
             environment_context['alfworld_goal_contract'] = GOAL_CONTRACT
         self.engine = NativeEvaluator(self.root if runtime_root is None else runtime_root, tasks, tokenizer, model_fingerprint,
                                       environment_context,
-                                      capabilities=capabilities, base_url=base_url, model_name=model_name)
+                                      capabilities=capabilities, base_url=base_url, model_name=model_name,
+                                      actor_parameters=actor_parameters)
         self.model_name = model_name
         self.model_fingerprint = model_fingerprint
         identity = dict(adapter=file_hash(__file__), witness=file_hash(witness.__file__), engine=self.engine.fingerprint)
         if protocol != PROTOCOL:
             identity['protocol'] = protocol
-        if protocol in V5_PROTOCOLS:
+        if protocol in MEMORY_PROTOCOLS:
             identity['alfworld_goal_contract'] = GOAL_CONTRACT
         self.fingerprint = digest(identity)
         self.job = None
@@ -174,7 +175,7 @@ class Native:
 
     def _bank(self, program, memories, family):
         context = dict(environment='alfworld', memory_scope='family', family=family)
-        if getattr(self, 'protocol', PROTOCOL) in V5_PROTOCOLS:
+        if getattr(self, 'protocol', PROTOCOL) in MEMORY_PROTOCOLS:
             context['alfworld_goal_contract'] = GOAL_CONTRACT
         variable_storage = getattr(self, 'protocol', PROTOCOL) in STORAGE_EVOLUTION_PROTOCOLS
         if family not in memories:
@@ -187,6 +188,8 @@ class Native:
         return bank
 
     def _learning_episode(self, row):
+        if getattr(self, 'v6', None) is not None and 'publication' in row:
+            return self.v6.published_episode(row)
         episode_hash = row['episode_hash']
         if not isinstance(episode_hash, str) or not re.fullmatch('[0-9a-f]{64}', episode_hash):
             raise ValueError('Invalid learning episode reference')
@@ -206,9 +209,12 @@ class Native:
 
     def verified_learning_evidence(self, ledger):
         """Bind each learning row to the code that actually executed it."""
+        if getattr(self, 'v6', None) is not None:
+            return self.v6.verified_learning_evidence(ledger)
         return [dict(row, program_hash=self._learning_episode(row)['program_hash']) for row in ledger]
 
-    def prepare(self, mechanism, starting_mechanism, initial_memory, ledger, *, metrics_dir=None):
+    def prepare(self, mechanism, starting_mechanism, initial_memory, ledger, *,
+                metrics_dir=None, resume_after=()):
         """Clone exact source or replay the same family-specific formal learning prefix."""
         old_program, program = Program(starting_mechanism), Program(mechanism)
         chains, seen = {}, set()
@@ -228,9 +234,44 @@ class Native:
         banks = {}
         started = time.monotonic()
         read_seconds = replay_seconds = 0.
-        completed = 0
+        completed = resumed_from = 0
+        # v6 supplies completed publication boundaries. Each candidate job owns
+        # its checkpoint; its state cannot be reused by another source or prefix.
+        checkpoint = Path(metrics_dir) / 'replay-checkpoint.json' if resume_after else None
+        if checkpoint is not None:
+            binding = dict(version=1, runtime=self.fingerprint, source=program.hash,
+                           mother=old_program.hash, memory=digest(initial_memory), ledger=digest(ledger))
+        if checkpoint is not None and checkpoint.exists():
+            receipt = _read(checkpoint)
+            progress = receipt['progress']
+            completed = progress['completed']
+            if (receipt['binding'] != binding or receipt['progress_hash'] != digest(progress)
+                    or type(completed) is not int or completed not in resume_after):
+                raise ValueError('Replay checkpoint differs from the registered candidate or learning prefix')
+            # Keep archive integrity checks on restart even for already replayed rows.
+            prior_chains = {}
+            for row in ledger[:completed]:
+                reading = time.monotonic()
+                episode = self._learning_episode(row)
+                read_seconds += time.monotonic() - reading
+                family = episode['family']
+                prior_chains[family] = _prefix(prior_chains.get(family, digest([])), row['episode_hash'])
+            snapshots = progress['banks']
+            if set(snapshots) != set(prior_chains) or set(progress['costs']) != set(prior_chains):
+                raise ValueError('Replay checkpoint family banks differ from the completed prefix')
+            for family, chain in prior_chains.items():
+                bank = self._bank(program, snapshots, family)
+                stats = progress['costs'][family]
+                if (bank.source_log_hash != chain or set(stats) != set(bank.stats)
+                        or stats['stored_tokens'] != bank.stats['stored_tokens']):
+                    raise ValueError('Replay checkpoint state or costs do not match the completed prefix')
+                bank.stats.update(stats)
+                banks[family] = bank
+            read_seconds += progress['read_verify_seconds']
+            replay_seconds = progress['replay_seconds']
+            resumed_from = completed
         try:
-            for row in ledger:
+            for row in ledger[completed:]:
                 reading = time.monotonic()
                 ep = self._learning_episode(row)
                 read_seconds += time.monotonic() - reading
@@ -258,12 +299,18 @@ class Native:
                     replay_seconds += time.monotonic() - replaying
                 bank.source_log_hash = _prefix(bank.source_log_hash, row['episode_hash'])
                 completed += 1
+                if checkpoint is not None and completed in resume_after:
+                    progress = dict(completed=completed, read_verify_seconds=read_seconds,
+                                    replay_seconds=replay_seconds, costs={f: b.stats for f, b in banks.items()},
+                                    banks={f: b.export_snapshot() for f, b in banks.items()})
+                    _write(checkpoint, dict(binding=binding, progress=progress, progress_hash=digest(progress)))
             prepared = {k: b.export_snapshot() for k, b in banks.items()}
         finally:
             if metrics_dir is not None:
                 _write(Path(metrics_dir) / 'replay-timing.json', dict(source=program.hash, records=len(ledger),
                        completed=completed, read_verify_seconds=read_seconds, replay_seconds=replay_seconds,
-                       elapsed=time.monotonic() - started, costs={f: b.stats for f, b in banks.items()}))
+                       elapsed=time.monotonic() - started, costs={f: b.stats for f, b in banks.items()},
+                       **({'resumed_from': resumed_from} if checkpoint is not None else {})))
         if metrics_dir is None:
             append(self.root / 'preparations.jsonl', dict(source=program.hash, records=len(ledger),
                    parents={f: s['snapshot_hash'] for f, s in initial_memory.items()},
@@ -291,7 +338,7 @@ class Native:
             rows.append(row)
         return rows
 
-    def _episode(self, program, memory, task, seed, label, panel, index):
+    def _episode(self, program, memory, task, seed, label, panel, index, *, with_receipt=False):
         self.engine.check_tasks([task])
         family = task['family']
         bank = self._bank(program, memory, family)
@@ -330,9 +377,11 @@ class Native:
             if complete == blocked:
                 if result['row']['status'] != 'deployed_learning_hook_failure' or label != 'learning':
                     raise ValueError('Invalid deployed learning failure receipt')
-                raise LearningMechanismError(learning_failure_evidence(directory, result))
-            if result['row']['status'] == 'method_eval_failure':
-                return dict(memory), result['row']
+                if not with_receipt:
+                    raise LearningMechanismError(learning_failure_evidence(directory, result))
+            if complete == blocked or result['row']['status'] == 'method_eval_failure':
+                unchanged = (dict(memory), result['row'])
+                return (*unchanged, directory.name) if with_receipt else unchanged
             snapshot = result['snapshot']
             if getattr(self, "protocol", PROTOCOL) in MIXED_PROTOCOLS and (
                     result['row']['family'] != family or snapshot['family'] != family
@@ -341,7 +390,7 @@ class Native:
                 raise ValueError('Native episode returned a different task-family bank')
             updated = dict(memory)
             updated[family] = snapshot
-            return updated, result['row']
+            return (updated, result['row'], directory.name) if with_receipt else (updated, result['row'])
 
     def _execute(self, directory, program, bank, before, task, seed, label):
         # A model response can be unknown after a crash. Retain the attempt and
