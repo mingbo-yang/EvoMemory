@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ import time
 
 from .policy import (
     CAPABILITY_JSON_BYTES, CAPABILITY_RECEIPT_BYTES, INPUT_BYTES, ITERATION_BUDGET,
-    MAX_MODEL_CALLS, OUTPUT_BYTES, CapabilityContractError, CapabilityInfrastructureError,
+    MAX_MODEL_CALLS, OUTPUT_BYTES, WORKER_CPU_LIMIT_SECONDS, CapabilityContractError, CapabilityInfrastructureError,
     GeneratedBudgetExceeded, Rejected, capability_request, json_copy,
     validate_output, validate_request, validate_source,
 )
@@ -36,6 +37,26 @@ class WorkerStartupError(Rejected):
         super().__init__(message)
         self.details = details or {}
 
+
+def _wait_worker_cpu(process, timeout, *, replay):
+    """Reap this specific child and collect its kernel usage, even on signal exit."""
+    if replay:
+        process.wait(timeout=timeout)
+        return process.cpu_seconds
+    # Popen.wait(timeout) uses waitpid and discards usage. As its sole waiter,
+    # use wait4 with the same bounded backoff and keep Popen's status in sync.
+    deadline = time.monotonic() + timeout
+    delay = .001
+    while True:
+        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+        if pid:
+            process.returncode = os.waitstatus_to_exitcode(status)
+            return usage.ru_utime + usage.ru_stime
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, .05)
 
 
 def _invoke_worker(request, timeout):
@@ -85,7 +106,7 @@ def _invoke_worker(request, timeout):
                         json.dumps(details, ensure_ascii=False, sort_keys=True), details=details)
                 bootstrap_seconds = time.monotonic() - started
                 try:
-                    process.wait(timeout=timeout)
+                    worker_cpu = _wait_worker_cpu(process, timeout, replay=replay is not None)
                 except subprocess.TimeoutExpired as exc:
                     raise GeneratedBudgetExceeded('worker exceeded cumulative five-second wall budget after trusted startup') from exc
                 out.seek(0)
@@ -104,6 +125,11 @@ def _invoke_worker(request, timeout):
                 process.kill()
                 process.wait()
     total_seconds = time.monotonic() - started
+    if process.returncode == -signal.SIGXCPU and worker_cpu >= WORKER_CPU_LIMIT_SECONDS:
+        raise GeneratedBudgetExceeded(
+            'isolated worker reached its one-second CPU limit after trusted startup',
+            resource_exit=dict(resource='RLIMIT_CPU', signal='SIGXCPU', stage='post_ready',
+                               limit_seconds=WORKER_CPU_LIMIT_SECONDS, worker_cpu_seconds=worker_cpu))
     if process.returncode != 0:
         raise Rejected('isolated worker rejected (%s): %s %s' % (
             process.returncode, raw[:500].decode(errors='replace'), error.decode(errors='replace')))

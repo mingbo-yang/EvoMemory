@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
 
-from . import v5_inquiry, v5_role_facts, v5_roles, v5_self_role
+from . import v5_inquiry, v5_role_facts, v5_roles, v5_self_role, v6_experience
 from .coevolution_roles import _learning_counts, _slot, validate_reviewer
 from .coevolution_workflow import ARM_COMPONENTS, policy_versions
 from .reviewer_evidence import _claim_witnesses, load_diagnosis_view
@@ -11,6 +11,7 @@ from .roles import _visible_row, storage_repair_feedback
 from .v5_groups import proposal_group, source_groups
 from .v5_preparation import prepare_unique
 from .v51_resource_repair import repair_storage_candidates
+from .v6_reflections import collect_round_reflections
 from .workflow import ContractError, ReviewOutputError, _check_policy, _read, digest
 
 
@@ -169,6 +170,9 @@ class V6Roles:
         # when a different deployed source produced the earlier trajectories.
         public['deployed.outcomes'] = _score_panel({'published': verified})
         inquiry = v5_inquiry.learning_cases(verified[-self.api.inquiry_round_size:], mother_memory)
+        experiences = v6_experience.select(evidence.get('experience_rounds', []), history, mother_source,
+                                           public['deployed.outcomes']['family_scores']['published'], self.api.tokens)
+        inquiry.update(experiences)
         public.update(inquiry)
         inquiry['deployed.outcomes'] = public['deployed.outcomes']
         if evidence.get('feedback') is not None:
@@ -267,12 +271,15 @@ class V6Roles:
             facts = dict(phase='round_end', reasons=reasons, required_group_citation='proposal_groups',
                          evidence_ids=list(observations), observations=observations,
                          development_evidence=pre['development_evidence'])
-        return v5_roles.collect_reflections(journal, 'round_end', ARM_COMPONENTS[arm], retained_roles, facts, reasons)
+        return collect_round_reflections(journal, ARM_COMPONENTS[arm], retained_roles, facts, reasons)
 
     def revise_roles(self, journal, *, arm, retained_roles, feedback, seed):
         eligible = ARM_COMPONENTS[arm]
         reflection = self.reflect_only(journal, arm=arm, retained_roles=retained_roles, feedback=feedback, seed=seed)
         output = dict(pending=None, decisions={}, revisions={}, duplicate_reflections=reflection)
+        if reflection.get('status') == 'reflection_invalid':
+            journal.seal('next_role_proposal', output)
+            return output
         opened = _read(journal.root / 'v6_proposals.json')
         retained = opened['branches'][feedback['retained_branch']]
         if retained['policies'] != policy_versions(retained_roles):

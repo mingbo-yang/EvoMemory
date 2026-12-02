@@ -805,8 +805,15 @@ class Roles:
             self.client.client.close()
 
     def _call(self, role, system, user, seed, *, policy_hash=None):
+        from evomem.alma_backend import (INKLING_FAST_MODEL_NAME, INKLING_FAST_TEMPLATE,
+                                         INKLING_MODEL_NAME, alfworld_actor_parameters)
         messages = _messages(system, user)
         temp, limit = (self.role_settings[role] if role in self.role_settings else self.v5_role_settings[role])
+        inkling_fast = self.model == INKLING_FAST_MODEL_NAME
+        if inkling_fast:
+            temp = 0
+            limit = 2400 if role in ('plan_group', 'propose', 'revise') else 1300
+        registered_limit = limit
         with self._token_lock:
             n = self.tokens.chat_count(messages)
             if (n + limit > self.context and role in ('propose', 'plan_group') and user.get('own_contract_error')
@@ -819,6 +826,8 @@ class Roles:
         full_window = v5_self_role.applies(role, user)
         if full_window:
             limit = v5_self_role.output_allowance(role, self.context, n, limit, correction=bool(user.get('prior_format_error')))
+            if inkling_fast:
+                limit = min(limit, registered_limit)
         if n + limit > self.context:
             if role == 'propose' and (self._job.path or '').startswith('batch/jobs/storage_repairs/'):
                 raise ContractError(f'Previous draft and its provenance do not fit the registered storage repair '
@@ -827,8 +836,9 @@ class Roles:
         request = dict(model=self.model, messages=messages, temperature=temp, top_p=1, max_tokens=limit,
                        seed=seed, response_format=_format(role, user),
                        chat_template_kwargs={'enable_thinking': False})
-        from evomem.alma_backend import INKLING_MODEL_NAME, alfworld_actor_parameters
-        if self.model == INKLING_MODEL_NAME:
+        if inkling_fast:
+            request.update(chat_template_kwargs=INKLING_FAST_TEMPLATE, thinking_token_budget=256)
+        elif self.model == INKLING_MODEL_NAME:
             budget = alfworld_actor_parameters(self.model, self.config.get('actor_parameters'))['thinking_token_budget']
             if budget >= limit:
                 raise ValueError('Inkling role reasoning budget must leave room for structured output')

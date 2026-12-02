@@ -60,6 +60,8 @@ class Tokenizer(HistoricalTokenizer):
                         if isinstance(message.get('content'), str) else message for message in messages]
         method = self.impl.apply_chat_template
         kwargs = dict(tokenize=True, add_generation_prompt=True, enable_thinking=False)
+        if self.model_name == 'inkling-2-mini':
+            kwargs['reasoning_effort'] = 'none'
         try:
             parameters = inspect.signature(method).parameters
         except (TypeError, ValueError):

@@ -37,6 +37,21 @@ class TrainingEvaluator(NativeFixture):
         return branch
 
 
+def test_new_evolution_cannot_append_rounds_or_frozen_scores_to_previous_version(tmp_path, assets):
+    zip_path, original = assets
+    plan = build_manifest(zip_path, zip_path, original)
+    cfg = dict(model_name='synthetic', base_url='http://127.0.0.1:1/v1', tokenizer_path='synthetic',
+               checkpoint_manifest=str(tmp_path / 'synthetic-model'))
+    previous = dict(arm='D', manifest_hash=digest(plan), model_hash=digest(cfg))
+    identity = tmp_path / 'D' / 'identity.json'
+    save_registration(identity, previous)
+    for entry in (v6_workflow.run_arm, v6_workflow.run_frozen):
+        with pytest.raises(ValueError, match='registration'):
+            entry(tmp_path, cfg, plan)
+    assert read(identity) == previous
+    assert not (tmp_path / 'D' / 'round-01').exists()
+
+
 def test_frozen_binds_tenth_deployment_and_two_independent_empty_banks(tmp_path, monkeypatch, assets):
     zip_path, original = assets
     plan = build_manifest(zip_path, zip_path, original)

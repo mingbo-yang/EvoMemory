@@ -138,6 +138,8 @@ class HookSession:
             return response
         except Exception as exc:
             row.update(status='rejected', error_type=type(exc).__name__, error=str(exc))
+            if isinstance(exc, GeneratedBudgetExceeded) and exc.resource_exit is not None:
+                row['resource_exit'] = json_copy(exc.resource_exit)
             if isinstance(exc, GeneratedBudgetExceeded) and 'budget_violation' in row:
                 exc.budget_violation = dict(row['budget_violation'], event=kind,
                                             position=row['sequence'], step=event.get('step'))

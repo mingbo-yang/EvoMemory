@@ -15,6 +15,7 @@ SOURCE_BYTES = 32768
 INPUT_BYTES = 2 * 1024 * 1024
 OUTPUT_BYTES = 512 * 1024
 STATE_BYTES = 256 * 1024
+WORKER_CPU_LIMIT_SECONDS = 1
 ITERATION_BUDGET = 100000
 MAX_MODEL_CALLS = 8
 LANGUAGE_VERSION = 'restricted-python-v2'
@@ -65,6 +66,10 @@ class CapabilityInfrastructureError(RuntimeError):
 
 class GeneratedBudgetExceeded(Rejected):
     """A trusted counter for generated work exceeded its declared limit."""
+
+    def __init__(self, message, *, resource_exit=None):
+        super().__init__(message)
+        self.resource_exit = resource_exit
 
 
 def _static_names(node, allowed):

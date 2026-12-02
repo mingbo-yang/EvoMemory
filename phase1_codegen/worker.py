@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import signal
 import sys
 import time
 
@@ -14,7 +15,7 @@ root = str(Path(__file__).resolve().parents[1])
 sys.path[:] = [root] + [p for p in sys.path[1:] if p and 'site-packages' not in p]
 from phase1_codegen.policy import (
     BudgetedLoops, CAPABILITY_CALLS, CAPABILITY_JSON_BYTES, INPUT_BYTES,
-    ITERATION_BUDGET, MAX_MODEL_CALLS, OUTPUT_BYTES, SAFE_CALLS, EXCEPTION_NAMES,
+    ITERATION_BUDGET, MAX_MODEL_CALLS, OUTPUT_BYTES, SAFE_CALLS, EXCEPTION_NAMES, WORKER_CPU_LIMIT_SECONDS,
     capability_request, json_copy, validate_output, validate_request, validate_source,
 )
 from phase1_codegen.isolation import install_filter, seccomp_library
@@ -86,7 +87,15 @@ def main(*, ready_fd=None, library_name=None):
             raise TrustedTermination('model result contract: ' + str(exc)) from None
     safe['model_call'] = model_call
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_CPU, (1, 1))
+    # Default, unblocked SIGXCPU terminates the process at the original one-second
+    # limit. A distinct hard fallback keeps an unexplained SIGKILL ambiguous.
+    signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGXCPU})
+    _, inherited_hard_limit = resource.getrlimit(resource.RLIMIT_CPU)
+    hard_limit = WORKER_CPU_LIMIT_SECONDS + 1
+    if inherited_hard_limit != resource.RLIM_INFINITY:
+        hard_limit = min(hard_limit, inherited_hard_limit)
+    resource.setrlimit(resource.RLIMIT_CPU, (WORKER_CPU_LIMIT_SECONDS, hard_limit))
     resource.setrlimit(resource.RLIMIT_AS, (128 * 1024 * 1024, 128 * 1024 * 1024))
     resource.setrlimit(resource.RLIMIT_FSIZE, (OUTPUT_BYTES, OUTPUT_BYTES))
     resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
@@ -110,7 +119,7 @@ def main(*, ready_fd=None, library_name=None):
     except NeedModelCall as missing:
         output = dict(needs_model=missing.request)
     output.update(capability_calls=calls, isolation=dict(
-        seccomp=True, no_new_privs=True, cpu_seconds=1,
+        seccomp=True, no_new_privs=True, cpu_seconds=WORKER_CPU_LIMIT_SECONDS,
         address_space_bytes=128 * 1024 * 1024,
         iteration_budget=iteration_budget,
         iterations_used=iteration_budget - remaining[0],
@@ -145,7 +154,6 @@ def run_event(**kwargs):
 
 def serve_replay(control_fd):
     import errno
-    import signal
     import socket
 
     library_name = seccomp_library()
@@ -183,8 +191,9 @@ def serve_replay(control_fd):
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
                 raise
-            _, status = os.waitpid(pid, 0)
-            control.sendall(str(os.waitstatus_to_exitcode(status)).encode('ascii'))
+            _, status, usage = os.wait4(pid, 0)
+            control.sendall(json.dumps([os.waitstatus_to_exitcode(status),
+                                        usage.ru_utime + usage.ru_stime]).encode('ascii'))
 
 
 if __name__ == '__main__':

@@ -83,7 +83,7 @@ Evolution Memory 使用单一紧凑格式：观测问题、定位代码片段、
 
 事件字段说明统一来自 `protocol.EVENT_CONTRACT`：当前环境信息属于 `event.visible`，`context` 仅包含运行元数据。诊断保留原生字段的实际存在情况，不补造 `goal`。Reviewer 保留完整当前目标、独立首尾文本片段与省略区间、Actor 送达收据；默认表达式求值和实际采用分别记录。父候选有限输入行为比较仅提供事实，不跳过原生验证或改动采纳。空值与缺键是执行事实，是否构成质量问题仍由 Reviewer 结合证据判断。
 
-Actor 上下文检查由 `evomem.actor_transport` 统一处理：保留 32768 tokens 上限与 1024 tokens 预留，超限在本地返回标准 `context_length_exceeded` 响应，使官方 ALMA 已有终止分支收到真实原因。拒绝收据标记 `network_request_sent=false`，不计为实际模型调用，不生成已验证任务分数，不提交 Task Memory。不得截断行动历史、提高上限或将 SDK 包装后的连接错误当成机制效果。
+Actor 发送前用 `evomem.actor_transport` 检查上下文。ALFWorld 将最终请求的 `max_tokens` 加到提示 token 数上，与登记的客户端 `context_tokens` 比较（默认 32768）。TextWorld 沿用至少 1024 tokens 的预留。超限时本地返回标准 `context_length_exceeded`，拒绝收据记录 `network_request_sent=false`、实际预留和上下文上限。官方 ALMA 据此终止该次执行，保留完整行动历史。
 
 代码、prompt、依赖、模型、参数、任务划分和实际状态均进入运行绑定。新代码不能恢复旧冻结运行；旧结果保持原样。每次搜索的提案次数从冻结协议的 `rounds_per_search` 读取，并与学习块数一致；框架故障的重跑也计入原授权总预算。工程检查通过不等于机制效果或泛化收益成立。
 

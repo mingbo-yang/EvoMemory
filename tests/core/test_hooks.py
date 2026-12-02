@@ -1,11 +1,14 @@
 """Synthetic contract checks, never effectiveness evidence."""
 import copy
+from contextlib import nullcontext
 import unittest
 
 from phase1_codegen.hooks import HookLimits, HookSession, replay_episode
 from phase1_codegen.memory import CodeMemory
-from phase1_codegen.policy import Rejected
-from phase1_codegen.program import BASELINE_SOURCE, Program
+from phase1_codegen.outcomes import candidate_hook_failure
+from phase1_codegen.policy import GeneratedBudgetExceeded, Rejected
+from phase1_codegen.program import BASELINE_SOURCE, Program, WORKER
+from phase1_codegen.replay_worker import preload_replay_worker
 from tests.core.test_engine import TinyTokenizer
 
 SOURCE = '''
@@ -60,6 +63,27 @@ def on_event(state, event, context):
     def episode(self):
         return dict(task_id='synthetic-task', family='synthetic-type', environment='alfworld',
                     goal='synthetic goal', history=[], score=0., done=True, error=None)
+
+    def test_cpu_limit_records_this_child_and_rejects_candidate_in_both_launch_modes(self):
+        source = """def on_event(state, event, context):
+    total = 0
+    for batch in range(1000):
+        total += sum(range(1000000))
+    return {"state": state, "session": {}, "memory": None}
+"""
+        for mode in ('direct', 'replay'):
+            with self.subTest(mode=mode), (preload_replay_worker(WORKER) if mode == 'replay' else nullcontext()):
+                bank = self.bank(source)
+                hook = HookSession(bank, self.task())
+                with self.assertRaises(GeneratedBudgetExceeded):
+                    hook.emit('task_start', {})
+                receipt = hook.trace[-1]['resource_exit']
+                self.assertEqual((receipt['resource'], receipt['signal'], receipt['stage']),
+                                 ('RLIMIT_CPU', 'SIGXCPU', 'post_ready'))
+                self.assertEqual(receipt['limit_seconds'], 1)
+                self.assertGreaterEqual(receipt['worker_cpu_seconds'], 1)
+                episode = dict(program_hash=bank.program.hash, error='Hook failed', memory_hook={'events': hook.trace})
+                self.assertTrue(candidate_hook_failure(episode, bank.program.hash))
 
     def test_rejects_unknown_version(self):
         with self.assertRaisesRegex(Rejected, 'explicitly frozen'):

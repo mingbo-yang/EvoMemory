@@ -9,6 +9,7 @@ import re
 import time
 from pathlib import Path
 
+from evomem.actor_transport import ACTOR_CONTEXT_TOKENS
 from evomem.common import append, digest, file_hash, read, write
 from phase1_codegen.alfworld_goal import AlfworldGoalError, GOAL_CONTRACT, bind_opening_goal
 from phase1_codegen.hooks import replay_episode
@@ -141,7 +142,8 @@ class Native:
     """Each public bank is a mapping from family to a validated, exact-program snapshot."""
 
     def __init__(self, root, tasks, tokenizer, model_fingerprint, *, base_url, model_name, capabilities=None,
-                 learning_archive=None, protocol=PROTOCOL, runtime_root=None, actor_parameters=None):
+                 learning_archive=None, protocol=PROTOCOL, runtime_root=None, actor_parameters=None,
+                 context_tokens=ACTOR_CONTEXT_TOKENS):
         if protocol not in (PROTOCOL, *NATIVE_PAIRED_PROTOCOLS):
             raise ValueError("Unknown ALFWorld evaluation protocol")
         self.root = Path(root).resolve()
@@ -156,7 +158,7 @@ class Native:
         self.engine = NativeEvaluator(self.root if runtime_root is None else runtime_root, tasks, tokenizer, model_fingerprint,
                                       environment_context,
                                       capabilities=capabilities, base_url=base_url, model_name=model_name,
-                                      actor_parameters=actor_parameters)
+                                      actor_parameters=actor_parameters, context_tokens=context_tokens)
         self.model_name = model_name
         self.model_fingerprint = model_fingerprint
         identity = dict(adapter=file_hash(__file__), witness=file_hash(witness.__file__), engine=self.engine.fingerprint)

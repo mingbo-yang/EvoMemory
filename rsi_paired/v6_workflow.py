@@ -3,8 +3,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .panel import save_registration
+from .v6_experience import round_experience
 from .workflow import _Journal, _lock, _public_episode, _read, _seed, _validate_score, digest
 
+IMPLEMENTATION_VERSION = 'evomemory-v6.1'
 
 def _key(source, memory):
     return digest([source, memory])
@@ -109,7 +111,7 @@ def _policies(state):
     return {role: state[role] for role in ('reviewer', 'evolver')}
 
 
-def evolve_round(stage, manifest, arm, index, start, prior_feedback, api, native, roles):
+def evolve_round(stage, manifest, arm, index, start, prior_feedback, api, native, roles, *, experience_rounds=()):
     """Only the committed result is a starting checkpoint. Intermediate writes are restartable jobs."""
     stage = Path(stage)
     seed = _seed(manifest['seed'], 'v6', index)
@@ -133,7 +135,8 @@ def evolve_round(stage, manifest, arm, index, start, prior_feedback, api, native
         if pending['effective_round'] != index + 1 or pending['base_hash'] != digest(old):
             raise ValueError('Pending roles no longer match the base combination or evaluation round')
         branches['pending'] = pending['roles']
-    evidence = dict(history=state['history'], feedback=prior_feedback, evidence_ids=['history', 'feedback'])
+    evidence = dict(history=state['history'], feedback=prior_feedback, experience_rounds=experience_rounds,
+                    evidence_ids=['history', 'feedback'])
     generated = roles.generate_groups(journal, roles_by_branch=branches, mother_source=state['mechanism'],
                                       mother_memory=state['memory'], evidence=evidence, seed=seed, ledger=state['ledger'])
     if set(generated) != set(branches) or any(len(group) > 3 for group in generated.values()):
@@ -269,10 +272,13 @@ def _bound(stage, manifest, arm, index, start, feedback, *, verify_native=True):
 def _round_seal(stage):
     from evomem.common import file_hash
     files = ['runtime.json', 'costs.json', 'batch/round_input.json', 'batch/shortlist.json',
-             'batch/decision.json', 'batch/feedback.json', 'batch/commit.json']
+             'batch/decision.json', 'batch/feedback.json', 'batch/commit.json', 'batch/modification_experiences.json']
     for name in ('role_revision', 'v6_proposals'):
         if (stage / f'batch/{name}.json').exists():
             files.append(f'batch/{name}.json')
+    reflection = 'batch/duplicate_reflections/round_end.json'
+    if (stage / reflection).is_file() and _read(stage / reflection).get('status') == 'reflection_invalid':
+        files.append(reflection)
     return {name: file_hash(stage / name) for name in files}
 
 
@@ -282,7 +288,8 @@ def _register(root, cfg, manifest, arm):
     validate_manifest(manifest)
     save_registration(root / 'registration.json', manifest)
     save_registration(root / 'configuration.json', _configuration(cfg))
-    save_registration(root / arm / 'identity.json', dict(arm=arm, manifest_hash=digest(manifest), model_hash=digest(cfg)))
+    save_registration(root / arm / 'identity.json', dict(arm=arm, manifest_hash=digest(manifest), model_hash=digest(cfg),
+                                                        implementation_version=IMPLEMENTATION_VERSION))
 
 
 def run_arm(root, cfg, manifest, arm='D'):
@@ -295,9 +302,12 @@ def run_arm(root, cfg, manifest, arm='D'):
         _register(root, cfg, manifest, arm)
         state, feedback = initial_state(arm=arm), None
         archive = root / arm / 'learning'
+        experience_rounds = []
         for index, batch in enumerate(manifest['rounds']):
             stage = root / arm / f'round-{index+1:02d}'
             completed = (stage / 'complete.json').is_file()
+            mother = state['mechanism']
+            archive_path = stage / 'batch/modification_experiences.json'
             if not completed:
                 print(f'v6 arm {arm} round {index+1}/{len(manifest["rounds"])}', flush=True)
                 bootstrap = manifest['bootstrap'] if index == 0 else []
@@ -305,15 +315,19 @@ def run_arm(root, cfg, manifest, arm='D'):
                 with open_stage(stage, cfg, manifest, tasks,
                                 arm=arm, learning_archive=archive) as api:
                     evolve_round(stage, manifest, arm, index, state, feedback, api,
-                                 V6Native(api.native, archive), V6Roles(api))
+                                 V6Native(api.native, archive), V6Roles(api), experience_rounds=experience_rounds)
                     audit = Audit(stage)
                     audit.is_mixed = audit.variable_storage = audit.streaming_protocol = True
                     audit.costs_and_wire()
                     if audit.errors or audit.native_missing_wire:
                         raise ValueError(f'Incomplete v6 native evidence: {audit.errors}')
                     save_registration(stage / 'costs.json', audit.report['costs'])
+                closed_feedback = _read(stage / 'batch/feedback.json')
+                save_registration(archive_path, round_experience(stage / 'batch', mother, closed_feedback))
                 save_registration(stage / 'complete.json', _round_seal(stage))
             state, feedback = _bound(stage, manifest, arm, index, state, feedback, verify_native=completed)
+            if index + 1 < len(manifest['rounds']):
+                experience_rounds.append(_read(archive_path))
         save_registration(root / arm / 'complete.json', dict(rounds=len(state['history']), state_hash=digest(state),
                                                              registration_hash=digest(manifest)))
     return state

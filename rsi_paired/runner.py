@@ -48,7 +48,7 @@ def _start_candidate_worker(root, cfg, tasks, phase, protocol, expected_native, 
         native = Native(root / "native", tasks, tokenizer, cfg["model_fingerprint"],
                         base_url=cfg["base_url"], model_name=cfg["model_name"], capabilities=caps,
                         protocol=protocol, runtime_root=layout, learning_archive=learning_archive,
-                        actor_parameters=cfg.get("actor_parameters"))
+                        actor_parameters=cfg.get("actor_parameters"), context_tokens=cfg["context_tokens"])
         resources.callback(native.close)
         # The fingerprint covers the full task manifest, model and capability catalog.
         if native.fingerprint != expected_native:
@@ -255,9 +255,10 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
             dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v51_*.py"))})
         dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v5_*.py"))})
         if is_v6:
+            from .v6_workflow import IMPLEMENTATION_VERSION
             from phase1_codegen import isolation, replay_worker
             dependencies["software"].update({m.__name__: file_hash(m.__file__) for m in (isolation, replay_worker)})
-            dependencies["implementation_version"] = "evomemory-v6"
+            dependencies["implementation_version"] = IMPLEMENTATION_VERSION
             dependencies["v6_scheduling"] = {"native": "family-lanes-when-spare-workers",
                                              "roles": "branch-and-component-parallel"}
             dependencies["selection_rule"] = "screen_at_least_parent_confirm_strict_and_independent"
@@ -276,7 +277,8 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
         cfg["model_catalog"] = caps.describe()
         native = Native(root / 'native', tasks, tokenizer, model_hash, base_url=cfg["base_url"],
                         model_name=cfg["model_name"], capabilities=caps, learning_archive=learning_archive,
-                        protocol=manifest["protocol"], actor_parameters=cfg.get("actor_parameters"))
+                        protocol=manifest["protocol"], actor_parameters=cfg.get("actor_parameters"),
+                        context_tokens=cfg["context_tokens"])
         resources.callback(native.close)
         dependencies.update(capability_fingerprint=caps.fingerprint, native_fingerprint=native.fingerprint)
         runtime = root / "runtime.json"

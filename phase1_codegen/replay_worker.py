@@ -1,6 +1,8 @@
 """Preload the trusted interpreter for replay; each invocation gets a fresh sandbox process."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+import json
+import math
 import os
 import select
 import signal
@@ -19,12 +21,16 @@ class _Child:
         self.control = control
         self.pidfd = pidfd
         self.returncode = None
+        self.cpu_seconds = None
 
     def _status(self, timeout):
         if self.returncode is None and select.select([self.control], [], [], timeout)[0]:
             try:
-                self.returncode = int(self.control.recv(32))
-            except (OSError, ValueError) as exc:
+                status, seconds = json.loads(self.control.recv(128))
+                if type(status) is not int or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+                    raise ValueError('Invalid replay child exit accounting')
+                self.returncode, self.cpu_seconds = status, seconds
+            except (OSError, TypeError, ValueError) as exc:
                 self.kill()
                 self.returncode = -signal.SIGKILL
                 raise OSError('Lost the trusted replay launcher') from exc

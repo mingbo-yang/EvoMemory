@@ -11,16 +11,25 @@ import re
 import time
 
 from .common import BASE_URL, MODEL_NAME, append, digest, dumps, events, write
-from .actor_transport import context_limit_response
+from .actor_transport import ACTOR_CONTEXT_TOKENS, context_limit_response
 
 CONTEXT=ContextVar('phase1_alma_episode',default=None)
 ACTOR_PARAMETERS=dict(temperature=0,top_p=1,max_tokens=512,
                       chat_template_kwargs={'enable_thinking':False})
 ALFWORLD_ACTOR_PARAMETERS = {**ACTOR_PARAMETERS, 'stop': ['\n']}
 INKLING_MODEL_NAME = 'inkling-2-mini-local'
+INKLING_FAST_MODEL_NAME = 'inkling-2-mini'
+INKLING_FAST_TEMPLATE = {'reasoning_effort': 'none'}
+INKLING_FAST_ACTOR_PARAMETERS = dict(temperature=0, top_p=1, max_tokens=512,
+    chat_template_kwargs=INKLING_FAST_TEMPLATE, logit_bias={'200008': -100})
+ALFWORLD_ACTION_EXAMPLE = 'Example of a complete reply:\ngo to countertop 1\n'
 
 
 def alfworld_actor_parameters(model_name, overrides=None):
+    if model_name == INKLING_FAST_MODEL_NAME:
+        if overrides is not None and overrides != INKLING_FAST_ACTOR_PARAMETERS:
+            raise ValueError('Inkling fast Actor parameters must match the baseline profile')
+        return copy.deepcopy(INKLING_FAST_ACTOR_PARAMETERS)
     if model_name != INKLING_MODEL_NAME:
         return ALFWORLD_ACTOR_PARAMETERS
     # A newline stop also stops Inkling's reasoning before the action.
@@ -45,7 +54,18 @@ ALFWORLD_ACTION_POLICY = (
 )
 
 
-def _alfworld_actor_prompt(get_prompt, upstream_policy):
+def inkling_fast_actions(messages):
+    latest_observation = next(message['content'] for message in reversed(messages) if message['role'] == 'user')
+    sections = re.findall(r'<Actions>\s*(.*?)\s*</Actions>', latest_observation, flags=re.S | re.I)
+    if not sections:
+        raise ValueError('The latest ALFWorld observation is missing its legal actions')
+    actions = list(dict.fromkeys(line.strip() for line in sections[-1].splitlines() if line.strip()))
+    if not actions:
+        raise ValueError('The latest ALFWorld observation has an empty legal action list')
+    return actions
+
+
+def _alfworld_actor_prompt(get_prompt, upstream_policy, *, example=''):
     """Keep ALMA's native observation, command list and rendered memory intact."""
     async def render(*args, **kwargs):
         messages = await get_prompt(*args, **kwargs)
@@ -53,7 +73,7 @@ def _alfworld_actor_prompt(get_prompt, upstream_policy):
         if system['role'] != 'system' or not system['content'].startswith(upstream_policy):
             raise ValueError('Unexpected ALFWorld system prompt')
         memory_suffix = system['content'][len(upstream_policy):]
-        return [dict(system, content=ALFWORLD_ACTION_POLICY + memory_suffix), *messages[1:]]
+        return [dict(system, content=ALFWORLD_ACTION_POLICY + example + memory_suffix), *messages[1:]]
 
     return render
 
@@ -109,10 +129,14 @@ class EvolvableMemoryStore:
 
 
 class ALMARunner:
-    def __init__(self,llm,tokenizer,ledger,selected_tasks,concurrency=2,*,actor_parameters=None):
+    def __init__(self,llm,tokenizer,ledger,selected_tasks,concurrency=2,*,actor_parameters=None,
+                 context_tokens=ACTOR_CONTEXT_TOKENS):
         from scripts.alma_feasibility import stage, VENDOR
         self.llm=llm;self.tokenizer=tokenizer;self.ledger=Path(ledger);self.concurrency=concurrency
         self.actor_parameters = alfworld_actor_parameters(llm.model_name, actor_parameters)
+        if type(context_tokens) is not int or context_tokens <= 0:
+            raise ValueError('Registered Actor context_tokens must be a positive integer')
+        self.context_tokens = context_tokens
         self.layout,_=stage(selected_tasks)
         from workflows.agent_workflow import Agent_Workflow
         from agents.base import init_global_tracker
@@ -132,9 +156,14 @@ class ALMARunner:
                 if body.get('model')!=owner.llm.model_name: raise ValueError('unexpected actor model')
                 if 'response_format' in body: raise ValueError('ALMA actor must retain raw action output')
                 step=sum(m['role']=='user' for m in body['messages'])-1
-                body.update(owner.actor_parameters,seed=ctx['model_seed']+step)
+                inkling_fast = owner.llm.model_name == INKLING_FAST_MODEL_NAME
+                seed = ctx['task']['seed'] if inkling_fast else ctx['model_seed']
+                body.update(owner.actor_parameters, seed=seed+step)
+                if inkling_fast:
+                    body.pop('stop', None)
+                    body['structured_outputs'] = {'choice': inkling_fast_actions(body['messages'])}
                 rejected=context_limit_response(request,body,tokenizer=owner.tokenizer,
-                    context=ctx,ledger=owner.ledger,model=owner.llm)
+                    context=ctx,ledger=owner.ledger,model=owner.llm,context_limit=owner.context_tokens)
                 if rejected is not None: return rejected
                 modified=httpx.Request(request.method,request.url,
                     headers={k:v for k,v in request.headers.items() if k.lower()!='content-length'},content=dumps(body).encode())
@@ -162,7 +191,9 @@ class ALMARunner:
                         messages=body['messages'],
                         finish_reason=choices[0].get('finish_reason'),
                         answer=choices[0].get('message',{}).get('content'),
-                        original_message_hash=digest(body['messages'])))
+                        original_message_hash=digest(body['messages']),
+                        **({'request_parameters': {k: v for k, v in body.items() if k != 'messages'}}
+                           if inkling_fast else {})))
             async def aclose(self): await self.inner.aclose()
 
         def factory(**kwargs):
@@ -178,7 +209,9 @@ class ALMARunner:
         self.workflow=Agent_Workflow([self.NoMemory()],self.llm.model_name,train_size=max(1,len(selected_tasks)),status='train',update_task='train')
         self.workflow.init_env('alfworld')
         from eval_envs.prompts.env_prompt import ALFWORLD_BASIC_PROMPT
-        self.workflow.env.get_prompt = _alfworld_actor_prompt(self.workflow.env.get_prompt, ALFWORLD_BASIC_PROMPT)
+        example = ALFWORLD_ACTION_EXAMPLE if self.llm.model_name == INKLING_FAST_MODEL_NAME else ''
+        self.workflow.env.get_prompt = _alfworld_actor_prompt(self.workflow.env.get_prompt, ALFWORLD_BASIC_PROMPT,
+                                                               example=example)
         if self.workflow.env.max_trails!=30: raise ValueError('ALMA episode budget drift')
         upstream_clone=self.workflow.env._clone_env
         def seeded_clone():

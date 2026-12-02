@@ -227,7 +227,7 @@ class TextWorldALMARunner:
                     raise Rejected('current TextWorld goal is missing from direct Actor input')
                 rejected = context_limit_response(request, body, tokenizer=owner.tokenizer,
                     context=ctx, ledger=owner.ledger, model=owner.llm,
-                    task_input_receipt=input_receipt)
+                    task_input_receipt=input_receipt, minimum_reserve=1024)
                 if rejected is not None:
                     return rejected
                 modified = httpx.Request(request.method, request.url,
