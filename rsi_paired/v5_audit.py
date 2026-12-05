@@ -2,6 +2,7 @@
 from .coevolution_audit import _wire
 from .v5_inquiry import exploration_view, reconsideration
 from .roles import _draft_excerpt, proposal_source
+from .terminal_write import needs_terminal_history, null_score_contract
 from .v5_groups import candidate_repair_limit, source_groups
 from .v5_roles import checked_plan
 from .workflow import _draft_seed, _read, _seed, digest
@@ -35,13 +36,14 @@ def _verify_send(audit, job, role, outcome, policy, packet, source, previous, er
                     and body['proposal_slot'] == {'index': row['slot_index'], 'count': 3},
                     f'Wrong assigned proposal: {job}')
     if role == 'plan_group' and not outcome['ok'] and outcome['error'].startswith('Reconsider the supported observation'):
-        checked = checked_plan(decoded, packet['evidence_ids'])
+        checked = checked_plan(decoded, packet['evidence_ids'], require_experience_source=bool(null_score_contract(view)))
         audit.check(not error and outcome['error'] == reconsideration(packet, checked)
                     and outcome.get('draft') == checked['retain_reason'],
                     f'Unbound inquiry reconsideration: {job}')
     if outcome['ok']:
         value = outcome['value']
-        actual = checked_plan(decoded, view['evidence_ids']) if role == 'plan_group' else {'source': proposal_source(decoded)}
+        actual = (checked_plan(decoded, view['evidence_ids'], require_experience_source=bool(null_score_contract(view)))
+                  if role == 'plan_group' else {'source': proposal_source(decoded)})
         audit.check(value == dict(actual, loaded_evolver_hash=policy, public_hash=digest(packet)),
                     f'Proposal result differs from raw model response: {job}')
 
@@ -257,10 +259,18 @@ def verify_resource_repairs(audit, phase, names, mother, records, seed):
             return True, None, None
 
         aliases = [s for s in names if s[0] == name[0] and slots[s]['source_hash'] == key]
+        other_aliases = [s for s in aliases if not needs_terminal_history(slots[s]['hypothesis'])]
         receipt, effective = correction_loop(row, facts, aliases, digest(mother), sources_used, generate, check, qualify,
-                                              paired_seed=seed if branch_scoped and phase == 'meta' else None)
+                                             paired_seed=seed if branch_scoped and phase == 'meta' else None,
+                                             packet=packet, other_aliases=other_aliases, qualify_other_aliases=qualify)
         if effective is not None:
             sources.update(dict.fromkeys(aliases, effective))
+        if (fallback := receipt.get('alias_replacement')) is not None:
+            attempt = next(a for a in receipt['attempts'] if a.get('alias_qualification', {}).get('valid'))
+            job = f"storage_repairs/{identity}/{attempt['index']}"
+            alternative = audit.outcome(job)['value']['source']
+            audit.check(digest(alternative) == fallback['source_hash'], 'Alias source differs from its check')
+            sources.update(dict.fromkeys(fallback['aliases'], alternative))
         expected[identity] = receipt
     audit.check(sealed == expected, f'Wrong {phase} storage repair evidence or attribution')
     if records is not None:

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from evomem.common import digest, file_hash
+from evomem.inkling_alfworld import logical_actor_rows
 from .witness import _deliveries
 from .candidate_behavior import VERSION as BEHAVIOR_VERSION, BehaviorReport, detail as behavior_detail
 
@@ -101,7 +102,7 @@ def _load_trace(receipt, row, source, *, sampled=False, rendered_comparison=Fals
         raise ValueError('Candidate comparison native outcome differs from the episode')
     with (directory / 'actor.jsonl').open() as stream:
         actors = [row for line in stream if (row := json.loads(line)).get('role') == 'actor']
-    return _trace(ep, actors, sample=(directory, result, binding) if sampled else None,
+    return _trace(ep, logical_actor_rows(actors), sample=(directory, result, binding) if sampled else None,
                   rendered_comparison=rendered_comparison)
 
 

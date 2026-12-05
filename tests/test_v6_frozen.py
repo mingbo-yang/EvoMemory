@@ -59,13 +59,14 @@ def test_frozen_binds_tenth_deployment_and_two_independent_empty_banks(tmp_path,
     assert len(plan['final']) == 100 and all('synthetic' in t['group_id'] for t in plan['final'])
     root = tmp_path / 'cold-comparison'
     cfg = dict(model_name='synthetic', base_url='http://127.0.0.1:1/v1', tokenizer_path='synthetic',
-               checkpoint_manifest=str(tmp_path / 'synthetic-model'))
+               checkpoint_manifest=str(tmp_path / 'synthetic-model'), candidate_workers=4, frozen_workers=1)
     training = TrainingEvaluator()
     final = PanelAdapter()  # Checks incoming memory is empty, then mutates that bank.
 
     @contextmanager
     def open_synthetic(stage, config, registration, tasks, *, arm, **kwargs):
         assert config == cfg and registration == plan and arm == 'D'
+        assert kwargs.get('frozen', False) == (stage.name == 'frozen')
         save_registration(stage / 'runtime.json', {'synthetic': True, 'registration': digest(plan)})
         if stage.name == 'frozen':
             assert tasks == [plan['bootstrap'][0], *plan['final']]

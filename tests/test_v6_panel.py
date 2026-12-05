@@ -112,3 +112,41 @@ def test_tight_group_capacity_can_require_exact_packing():
     assert [len(b) for b in batches] == sizes
     owners = [{row[0] for row in batch} for batch in batches]
     assert sum(map(len, owners)) == len(set.union(*owners))
+
+
+def test_test134_preserves_development_and_separates_actor_and_environment_seed(assets):
+    from rsi_paired.workflow import _seed
+    zip_path, original_v5 = assets
+    source = v6_panel.build_manifest(zip_path, zip_path, original_v5, **SMALL)
+    # Construct independent held-out fixture games with identities valid for the pinned holdout seed.
+    baseline = []
+    for i in range(134):
+        row = deepcopy(source['final'][i % len(source['final'])])
+        parts = row['archive_member'].split('/')
+        parts[1], parts[3] = 'valid_unseen', f'new-synthetic-{i}'
+        member = '/'.join(parts)
+        row.update(archive_member=member, game_sha256=digest(member), split='valid_unseen',
+                   seed=_seed(source['holdout_seed'], 'environment', member),
+                   id='rsi-alfworld/' + digest(member)[:18])
+        baseline.append(row)
+    seeds = {t['id']: i + 10 for i,t in enumerate(baseline)}
+    frozen = dict(evaluation=baseline, actor_seeds=seeds, kind='formal', environment='alfworld',
+                  evaluation_protocol='baseline-test134-v1', seed=source['holdout_seed'],
+                  games_sha256=source['games_sha256'], metadata_sha256=source['metadata_sha256'])
+    plan = v6_panel.register_test134(source, frozen)
+    assert [task['id'] for task in plan['final']] == [t['id'] for t in baseline]
+    assert [task['actor_seed'] for task in plan['final']] == list(seeds.values())
+    assert plan['selection'] == []
+    for old, new in zip(v6_panel.development_batches(source), v6_panel.development_batches(plan)):
+        assert old == [{k: v for k,v in t.items() if k != 'actor_seed'} for t in new]
+    for defect in ('seed', 'order', 'dev_seed'):
+        changed = deepcopy(plan)
+        if defect == 'seed':
+            changed['final'][0]['actor_seed'] += 1
+        elif defect == 'order':
+            changed['final'].reverse()
+        else:
+            changed['rounds'][0]['confirm'][0].pop('actor_seed')
+        changed['holdout_hash'] = digest([changed['selection'], changed['final']])
+        with pytest.raises(ValueError, match='seed|Actor seed'):
+            v6_panel.validate_manifest(changed)

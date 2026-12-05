@@ -25,6 +25,38 @@ REVIEW_FEEDBACK_TOKENS = 7000
 WRITE_FIELDS = ('task_id', 'group_id', 'room', 'family', 'environment', 'goal',
                 'history', 'score', 'done', 'error', 'phase', 'seed')
 
+FEEDBACK_CONTRACT_ID = 'environment.feedback'
+PRIVATE_TERMINAL_SCORE_ENVIRONMENTS = frozenset(('hotpotqa', 'apps'))
+
+
+def public_feedback_contract(environment):
+    """Describe what a generated mechanism can observe in this registered native environment."""
+    public_history = {
+        'hotpotqa': 'Search and Lookup actions and their returned text; Finish contains the submitted answer.',
+        'apps': 'Run actions and their public outputs; Submit contains the submitted code.',
+        'webshop': 'Public shopping actions and page observations.',
+        'alfworld': 'Public actions, observations and terminal reward.',
+    }
+    if environment in PRIVATE_TERMINAL_SCORE_ENVIRONMENTS:
+        availability = 'always_null'
+        meaning = ('The Hook receives None on every episode. Development scores shown to the roles are '
+                   'private grader outcomes, unavailable to generated memory. Public actions and observations '
+                   'can be stored ungraded; label inferred quality as an inference. An episode ending gives no '
+                   'correctness label. A fixed instruction is a valid strategy; distinguish it from retrieval '
+                   'of prior experiences when describing its effect.')
+    elif environment == 'webshop':
+        availability = 'optional'
+        meaning = 'The Hook receives a public reward in [0, 1] when supplied. None means unavailable.'
+    elif environment == 'alfworld':
+        availability = 'public'
+        meaning = 'The Hook receives the public numeric episode reward.'
+    else:
+        raise ValueError(f'Unknown native terminal feedback contract for {environment!r}')
+    return dict(environment=environment, field='task_end.experience.score', availability=availability,
+                meaning=meaning, usable_evidence=public_history[environment],
+                scope='Interface specification. To diagnose a defect, also cite the source or a development observation showing the conflict.')
+
+
 # Describes the existing transport, not a second validator or a mechanism recipe.
 # Model-facing instructions and evidence use this same description. Native field
 # absence is meaningful: in particular ALFWorld need not provide a separate goal.
@@ -75,7 +107,8 @@ EVENT_CONTRACT = {
                 'optional': {
                     'group_id': 'string', 'room': 'string or integer; dataset room identifier', 'goal': 'string',
                     'history': 'list of step objects; observation/action/next_observation strings; optional admissible list and listed_exactly boolean',
-                    'score': 'number; native task reward',
+                    'score': ('number or null; public terminal reward. APPS and HotpotQA expose null because '
+                              'their judge scores are private. WebShop can also expose null.'),
                     'done': 'boolean; termination, not necessarily success',
                     'error': 'null for a completed permitted episode',
                     'phase': 'string', 'seed': 'integer',

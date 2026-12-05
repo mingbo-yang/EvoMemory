@@ -1,10 +1,46 @@
-"""Public, receipt-bound ALFWorld mechanism changes from completed v6 rounds."""
+"""Public, receipt-bound mechanism changes from completed v6 rounds."""
 from difflib import unified_diff
 
 from evomem.common import dumps
 from phase1_codegen.experience import RETRIEVAL_LIMIT, RETRIEVAL_TOKENS
 from .roles import _safe_diff_line
 from .workflow import _read, digest
+
+
+BANK_COLUMNS = ('completed', 'not_completed', 'observed_before', 'empty_before', 'missing_before',
+                'observed_after', 'empty_after', 'missing_after')
+
+
+def bank_observations(streams):
+    """Summarize exact empty JSON banks from the existing 240-character native snapshot prefixes."""
+    counts = {}
+    for label, rows in streams.items():
+        if rows is None:
+            counts[label] = None
+            continue
+        families = {}
+        for row in rows:
+            family = row['family']
+            if family not in families:
+                families[family] = dict.fromkeys(BANK_COLUMNS, 0)
+            values = families[family]
+            if row['status'] != 'completed':
+                values['not_completed'] += 1
+                continue
+            values['completed'] += 1
+            evidence = row.get('evidence') or {}
+            for side in ('before', 'after'):
+                sample = evidence.get('storage_sample_' + side)
+                if isinstance(sample, str) and len(sample) >= 2 and sample.startswith('{'):
+                    values['observed_' + side] += 1
+                    # A native JSON object longer than two characters cannot have this as its 240-char prefix.
+                    values['empty_' + side] += sample == '{}'
+                else:
+                    values['missing_' + side] += 1
+        counts[label] = {family: list(values.values()) for family, values in families.items()}
+    return dict(columns=list(BANK_COLUMNS), counts_by_family=counts,
+                scope='Completed episode boundaries only. Empty means exactly {}. Nonempty does not prove retrieval; '
+                      'an unobserved boundary supplies no measurement.')
 
 
 def _source_change(parent, source):
@@ -93,6 +129,30 @@ def round_experience(batch, mother, feedback):
                 screen=_comparison(feedback['screen'], key, parent), confirm=_comparison(feedback['confirm'], key, parent),
                 selected_mechanism=key == feedback['decision']['selected'], retained_roles=branch == feedback['retained_branch'],
                 slot_receipt_hash=digest(receipt))
+            guard = 'terminal_score_guard_line_leaving_state_unchanged'
+            if guard in receipt:
+                records[slot]['admission'][guard] = receipt[guard]
+            if 'experience_source' in receipt['hypothesis']:
+                records[slot]['observed_banks'] = bank_observations({
+                    phase: feedback[phase].get(key) for phase in ('screen', 'confirm')})
+            if slot in repair.get('alias_replacement', {}).get('aliases', ()):
+                records[slot]['admission']['qualified_shared_draft'] = True
+            if 'candidate_behavior' in feedback:
+                observation = feedback['candidate_behavior'].get(key)
+                if observation is not None:
+                    # Keep an independently checkable reference to the complete sample.
+                    # The shared role-history budget also covers observations.
+                    samples = observation['samples']
+                    records[slot]['behavior'] = dict(scope=observation['scope'], receipt_hash=observation['receipt_hash'],
+                        aligned_actor_requests=sum(item['aligned_actor_requests'] for item in samples),
+                        different_rendered_memory=sum(item['different_rendered_memory'] or 0 for item in samples),
+                        matched_writes=sum(item['different_observed_edits'] is not None for item in samples),
+                        differing_writes=sum(item['different_observed_edits'] is True for item in samples),
+                        sample=next((item for item in samples if item['different_rendered_memory']
+                                     or item['different_observed_edits']), samples[0]))
+                else:
+                    records[slot]['behavior'] = dict(scope='no separate screened sample',
+                        status='parent_copy' if parent_copy else 'unavailable')
     return bundle
 
 

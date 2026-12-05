@@ -7,12 +7,16 @@ from phase1_codegen.storage_budget import MIN_CAPACITY_TOKENS, MAX_CAPACITY_TOKE
 from . import v5_inquiry
 from .panel import MEMORY_PROTOCOLS, STORAGE_EVOLUTION_PROTOCOLS, V51_REPAIR_LIMIT
 from .roles import AUTHOR, ROLE_SETTINGS, _english_instruction, _evidence_ids, policy_instruction, proposal_source
+from .terminal_write import EXPERIENCE_SOURCES, null_score_contract
 from .workflow import ContractError, InfrastructurePending, SLOTS, digest
 
 
 HOOK_INTERFACE_PROMPT = hook_interface_prompt(
     'ALFWorld task_start exposes the public instruction in both event.goal and event.visible.goal. '
     'Later events may omit the goal.')
+INTERACTIVE_HOOK_PROMPT = hook_interface_prompt(
+    'For interactive tasks, the public goal and observation are in event.visible.goal and event.visible.obs. '
+    'A task-end Hook receives only the episode and feedback exposed by the environment.')
 
 V5_ROLE_SETTINGS = {'plan_group': ROLE_SETTINGS['propose'], 'evolver_reflect': (0, 1024),
                     'reviewer_reflect': (0, 1024)}
@@ -78,16 +82,28 @@ def family_storage_evidence(banks):
             if isinstance(bank, dict) and 'capacity' in bank and 'stored_tokens' in bank}
 
 
+def storage_guidance(adapter):
+    families = getattr(adapter, 'registered_families', ())
+    if not families:
+        return STORAGE_GUIDANCE
+    return STORAGE_GUIDANCE.replace('clean, cool, heat, light, simple, two', ', '.join(families)).replace(
+        '"cool": 24576', f'"{families[0]}": 24576')
+
+
 def proposal_contract(adapter):
     protocol = getattr(adapter, 'protocol', None)
     if protocol not in MEMORY_PROTOCOLS:
         return EVENT_CONTRACT, LANGUAGE_RULES_PROMPT
     contract = deepcopy(EVENT_CONTRACT)
-    contract['inputs']['event']['by_type']['task_start']['goal'] = (
-        'Nonempty public ALFWorld opening instruction. event.visible.goal contains the identical text. '
-        'The host reads an explicit goal or the marked instruction in the opening observation.')
-    contract['inputs']['event']['visible_optional_fields']['goal'] = (
-        'Always available at ALFWorld task_start under this contract. Optional on subsequent events.')
+    if getattr(adapter, 'registered_families', ()):
+        contract['inputs']['event']['visible_optional_fields']['goal'] = (
+            'Public task instruction. Available at task_start and in interactive observations.')
+    else:
+        contract['inputs']['event']['by_type']['task_start']['goal'] = (
+            'Nonempty public ALFWorld opening instruction. event.visible.goal contains the identical text. '
+            'The host reads an explicit goal or the marked instruction in the opening observation.')
+        contract['inputs']['event']['visible_optional_fields']['goal'] = (
+            'Always available at ALFWorld task_start under this contract. Optional on subsequent events.')
     if protocol not in STORAGE_EVOLUTION_PROTOCOLS:
         return contract, LANGUAGE_RULES_PROMPT
     contract['inputs']['event']['always']['storage_budget'] = {
@@ -96,14 +112,17 @@ def proposal_contract(adapter):
         'remaining_tokens': 'capacity_tokens minus used_tokens before this hook',
     }
     rules = language_rules_prompt(capacity="the registered family limit on")
-    return contract, rules + '\n' + STORAGE_GUIDANCE
+    return contract, rules + '\n' + storage_guidance(adapter)
 
 
 def wire_schema(role, user, obj, citations):
     string = {'type': 'string'}
     ids = citations(user['public_evidence']['evidence_ids'])
     if role == 'plan_group':
-        hypothesis = obj(dict(evidence_ids=ids, change=string, expected_behavior=string))
+        fields = dict(evidence_ids=ids, change=string, expected_behavior=string)
+        if null_score_contract(user['public_evidence']):
+            fields['experience_source'] = {'type': 'string', 'enum': list(EXPERIENCE_SOURCES)}
+        hypothesis = obj(fields)
         def nullable(value):
             return {'anyOf': [value, {'type': 'null'}]}
         return obj(dict(hypotheses={'type': 'array', 'maxItems': SLOTS, 'items': hypothesis},
@@ -121,23 +140,32 @@ def _bounded(value, *, empty=False):
     return value
 
 
-def _hypothesis(value, ids):
-    if not isinstance(value, dict) or set(value) != {'evidence_ids', 'change', 'expected_behavior'}:
+def _hypothesis(value, ids, require_experience_source):
+    required = {'evidence_ids', 'change', 'expected_behavior'}
+    if require_experience_source:
+        required.add('experience_source')
+    if not isinstance(value, dict) or set(value) != required:
         raise ContractError('A hypothesis must give evidence, change and expected behavior')
-    return dict(evidence_ids=_evidence_ids(value['evidence_ids'], ids),
-                change=_bounded(value['change']), expected_behavior=_bounded(value['expected_behavior']))
+    result = dict(evidence_ids=_evidence_ids(value['evidence_ids'], ids),
+                  change=_bounded(value['change']), expected_behavior=_bounded(value['expected_behavior']))
+    if require_experience_source:
+        provenance = value['experience_source']
+        if provenance not in EXPERIENCE_SOURCES:
+            raise ContractError('experience_source must describe how the proposed mechanism obtains prior experience')
+        result['experience_source'] = provenance
+    return result
 
 
-def checked_plan(value, ids):
+def checked_plan(value, ids, *, require_experience_source=False):
     fields = {'hypotheses', 'retain_reason', 'source', 'alternative'}
     if not isinstance(value, dict) or set(value) != fields or not isinstance(value['hypotheses'], list):
         raise ContractError('Invalid proposal group structure')
     if len(value['hypotheses']) > SLOTS:
         raise ContractError('At most three scheduled hypotheses')
-    planned = [_hypothesis(h, ids) for h in value['hypotheses']]
+    planned = [_hypothesis(h, ids, require_experience_source) for h in value['hypotheses']]
     alternative = value['alternative']
     if alternative is not None:
-        alternative = _hypothesis(alternative, ids)
+        alternative = _hypothesis(alternative, ids, require_experience_source)
     source = value['source']
     if planned and (not isinstance(source, str) or not source.strip()):
         raise ContractError('A scheduled first hypothesis needs complete source')
@@ -160,7 +188,8 @@ def plan_group(adapter, evolver, mechanism, packet, seed, previous=None, error=N
     slot = {'index': 1, 'count': SLOTS}
     strategy = policy_instruction(evolver, dict(packet, role_phase='propose', proposal_slot=slot), bool(error))
     guide = v5_inquiry.EXPLORE_PLAN if exploring else PLAN
-    system = '\n'.join((guide, HOOK_INTERFACE_PROMPT, language_rules, evolver['propose']['prompt'], strategy))
+    interface = INTERACTIVE_HOOK_PROMPT if getattr(adapter, 'registered_families', ()) else HOOK_INTERFACE_PROMPT
+    system = '\n'.join((guide, interface, language_rules, evolver['propose']['prompt'], strategy))
     if adapter.mixed_families and not exploring:
         system += '\n' + adapter.mixed_review_instruction
     if adapter.config.get('model_catalog'):
@@ -172,8 +201,21 @@ def plan_group(adapter, evolver, mechanism, packet, seed, previous=None, error=N
     if error:
         user.update(own_draft=previous, own_contract_error=error)
     policy_hash = digest(evolver)
+    require_experience_source = bool(null_score_contract(view))
+    if require_experience_source:
+        system += ('\nFor each hypothesis and alternative, declare experience_source for the entire proposed '
+                   'mechanism. Start from an empty persistent bank. Each new candidate rebuilds its own bank '
+                   'by replaying public events; it is never handed a labeled bank of prior successes. Trace '
+                   'where the data used by the claimed behavior would first enter persistent state, including '
+                   'inherited code even when this edit changes retrieval or presentation only. Choose task_end '
+                   'if any required prior experience must originate in task_end writes. Choose other_events '
+                   'only if earlier event hooks themselves populate all required prior experience without a '
+                   'task_end write. Choose no_prior_experience only if the claimed effect itself works with '
+                   'empty history. A fallback instruction shown when retrieval finds nothing does not establish '
+                   'a claim about using past experiences. The declaration applies to the primary and alternate '
+                   'hypotheses and is binding during implementation and repair.')
     value, public = adapter._call('plan_group', system, user, seed, policy_hash=policy_hash)
-    checked = checked_plan(value, view['evidence_ids'])
+    checked = checked_plan(value, view['evidence_ids'], require_experience_source=require_experience_source)
     if 'hypothesis' in mode and not exploring and not error and not checked['hypotheses']:
         # One targeted reconsideration. The model can still submit an empty plan.
         reconsider = v5_inquiry.reconsideration(packet, checked)
@@ -190,7 +232,8 @@ def propose_hypothesis(adapter, evolver, mechanism, packet, seed, previous, erro
     event_contract, language_rules = proposal_contract(adapter)
     slot = _slot(slot_index)
     strategy = policy_instruction(evolver, dict(packet, role_phase='propose', proposal_slot=slot), bool(error))
-    system = '\n'.join((AUTHOR, HOOK_INTERFACE_PROMPT, language_rules, evolver['propose']['prompt'], strategy,
+    interface = INTERACTIVE_HOOK_PROMPT if getattr(adapter, 'registered_families', ()) else HOOK_INTERFACE_PROMPT
+    system = '\n'.join((AUTHOR, interface, language_rules, evolver['propose']['prompt'], strategy,
                         'Implement the sealed assigned hypothesis using its cited public evidence.'))
     if adapter.mixed_families:
         system += '\n' + adapter.mixed_review_instruction

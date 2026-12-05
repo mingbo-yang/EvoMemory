@@ -6,6 +6,7 @@ import json
 import re
 from pathlib import Path
 
+from evomem.inkling_alfworld import verified_budget_failure
 from phase1_codegen.outcomes import candidate_hook_failure
 
 from .workflow import (ContractError, LearningMechanismError, PROTOCOL, REPAIR_VERSION, _draft_seed, _public_episode,
@@ -147,7 +148,7 @@ class Audit:
         if blocked:
             self.check(learning and not archive.exists() and not (path.parent / "complete.json").exists(),
                        "Blocked learning was also published as a completion or experience")
-        elif learning:
+        elif learning and row["status"] == "completed":
             self.check(archive.is_file() and file_hash(archive) == episode_hash, "Native learning archive changed")
         witness = exact if exact.is_file() else archive if learning and archive.is_file() else None
         exact_bytes = witness.read_bytes() if witness else None
@@ -161,21 +162,33 @@ class Audit:
             if self.check(valid_wire and digest(ordered) == digest(ep) and
                           (witness is None or wire == exact_bytes), "Native ordered episode digest/content changed"):
                 self.ordered_wire_verified += 1
+        from .native import native_executor, verify_formal_metrics
+        environment = binding.get("environment", "alfworld")
+        executor = native_executor(environment)
         valid = (ep["task_id"] == row["task_id"] and ep["phase"] == row["phase"] == binding["scope"]
-                 and ep["environment"] == row["environment"] == "alfworld" and ep["family"] == row["family"]
+                 and ep["environment"] == row["environment"] == environment and ep["family"] == row["family"]
                  and ep["seed"] == binding["seed"] and ep["program_hash"] == binding["source"]
                  and ep["synthetic"] is False and row["native_score"] == ep["score"]
                  and ep.get("error") == row.get("error"))
         if blocked:
             from .native import _candidate_error
             valid &= (row["status"] == "deployed_learning_hook_failure" and row["score"] is None
-                      and ep["executor"] == 'ALMA.Agent_Workflow.run_single_task' and ep['native_reward_verified'] is False
+                      and ep["executor"] == executor and ep['native_reward_verified'] is False
                       and ep["score"] is None and candidate_hook_failure(ep, binding["source"])
                       and row["candidate_error"] == _candidate_error(ep) and not ep["memory_hook"]["committed"]
                       and ep["generated_memory_write_calls"] == 0 and ep["memory_hash_before"] == ep["memory_hash_after"])
         elif row["status"] == "method_eval_failure":
-            valid &= (not learning and row["score"] == 0 and ep["score"] is None
-                      and candidate_hook_failure(ep, binding["source"]))
+            if ep.get("error") == "OutputTruncated" and ep.get("actor_output_failures"):
+                actors = [r for r in lines(attempt / "actor.jsonl") if r.get("role") == "actor"]
+                from .native import _candidate_error
+                valid &= (verified_budget_failure(ep, actors, binding["source"])
+                          and row["candidate_error"] == _candidate_error(ep) and not ep["memory_hook"]["committed"]
+                          and ep["generated_memory_write_calls"] == 0 and ep["memory_hash_before"] == ep["memory_hash_after"])
+            else:
+                valid &= not learning and candidate_hook_failure(ep, binding["source"])
+            valid &= row["score"] == 0 and ep["score"] is None
+        elif environment != "alfworld":
+            valid &= row["status"] == "completed" and not ep["error"] and verify_formal_metrics(ep, row)
         else:
             recorder = ep["native_recorder"]
             reward = recorder["steps"][-1]["scores"] if recorder["steps"] else 0
@@ -194,7 +207,7 @@ class Audit:
             jobs = self.batch / "jobs"
             relative = job_path.relative_to(jobs)
             if (relative.parts != ("bootstrap", "private") and
-                    not (len(relative.parts) == 3 and relative.parts[0] in ("screen", "revalidation")
+                    not (len(relative.parts) == 3 and relative.parts[0] in ("screen", "revalidation", "independent")
                          and re.fullmatch(r"[0-9a-f]{64}", relative.parts[1]) and relative.parts[2] == "private")):
                 raise ValueError("Unexpected streaming native job path")
             self.native_origins.add(self.root)
@@ -219,8 +232,8 @@ class Audit:
     def _check_storage(self, source, family, snapshot):
         from phase1_codegen.storage_budget import STORAGE_VERSION, family_capacity
         from phase1_codegen.protocol import READ_TOP_K, READ_TOKENS
-        limit = family_capacity(source, family)
         context = json.loads(snapshot["context_wire"])
+        limit = family_capacity(source, family, context["environment"])
         self.check(context.get("storage_budget_version") == STORAGE_VERSION and context.get("family") == family
                    and snapshot["capacity"] == limit and snapshot["top_k"] == READ_TOP_K
                    and snapshot["read_budget"] == READ_TOKENS and 0 <= snapshot["stored_tokens"] <= limit,
@@ -249,6 +262,8 @@ class Audit:
                         task=digest(task), seed=seed, scope="learning" if panel is None else "panel",
                         panel=panel, index=index)
         self.check(all(binding.get(k) == v for k,v in expected.items())
+                   and binding.get("environment", "alfworld") == task.get("environment", "alfworld")
+                   and actual["environment"] == json.loads(after["context_wire"]).get("environment") == task.get("environment", "alfworld")
                    and actual["task_id"] == task["id"] and actual["family"] == family and env_seed == task["seed"]
                    and before_hash == before["memory_hash"] and json.loads(after["context_wire"])["family"] == family
                    and (row is None or digest(actual) == digest(row)), f"Native task binding mismatch for {job}/{index}")

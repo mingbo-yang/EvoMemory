@@ -442,9 +442,9 @@ def policy_instruction(package, evidence, repairing, *, strict=False):
         return _english_instruction(value, empty=True)
     if not isinstance(value, dict) or set(value) != {'checked_facts', 'hypothesis'}:
         raise ContractError('Revised proposing policy must separate checked_facts from its hypothesis')
-    contract.check_facts(value['checked_facts'], facts)
+    checked = contract.checked_measurements(value['checked_facts'], facts)
     hypothesis = _english_instruction(value['hypothesis'])
-    return 'Verified measurements: ' + dumps(value['checked_facts']) + '\nUntested guidance: ' + hypothesis
+    return 'Verified measurements: ' + dumps(checked) + '\nUntested guidance: ' + hypothesis
 
 
 def _visible_row(row):
@@ -570,6 +570,8 @@ def storage_repair_feedback(receipt):
                           for attempt in receipt.get('attempts', [])]
     if receipt.get('replacement_failure'):
         result['replacement_failure'] = receipt['replacement_failure']
+    if receipt.get('alias_replacement'):
+        result['alias_replacement'] = receipt['alias_replacement']
     return result
 
 
@@ -668,8 +670,9 @@ def _review_findings(response, evidence):
     facts = evidence.get('development_evidence')
     fields = {'findings'}
     if facts is not None:
-        from .v5_role_facts import check_facts
-        check_facts(response.get('checked_facts'), facts)
+        from .v5_role_facts import checked_measurements
+        checked = checked_measurements(response.get('checked_facts'), facts)
+        response = dict(response, checked_facts=checked)
         fields.add('checked_facts')
     findings = response.get('findings')
     if set(response) != fields or not isinstance(findings, list) or not 1 <= len(findings) <= 8:
@@ -678,7 +681,8 @@ def _review_findings(response, evidence):
     for index, finding in enumerate(findings, 1):
         expected = {'evidence_ids', 'judgment', 'observation'}
         if facts is not None and isinstance(finding, dict):
-            from .v5_role_facts import check_finding
+            from .v5_role_facts import check_finding, expand_finding
+            finding = expand_finding(finding, evidence)
             try:
                 check_finding(finding, evidence)
             except ContractError as exc:
@@ -811,7 +815,6 @@ class Roles:
         temp, limit = (self.role_settings[role] if role in self.role_settings else self.v5_role_settings[role])
         inkling_fast = self.model == INKLING_FAST_MODEL_NAME
         if inkling_fast:
-            temp = 0
             limit = 2400 if role in ('plan_group', 'propose', 'revise') else 1300
         registered_limit = limit
         with self._token_lock:
@@ -833,9 +836,17 @@ class Roles:
                 raise ContractError(f'Previous draft and its provenance do not fit the registered storage repair '
                                     f'context ({n} input + {limit} reserved > {self.context})')
             raise ValueError(f'{role} input requires {n} tokens with {limit} reserved; limit {self.context}')
+        schema_format = _format(role, user)
+        schema = schema_format['json_schema']['schema']
+        v62 = getattr(self, 'implementation_version', None) == 'evomemory-v6.2'
         request = dict(model=self.model, messages=messages, temperature=temp, top_p=1, max_tokens=limit,
-                       seed=seed, response_format=_format(role, user),
+                       seed=seed,
                        chat_template_kwargs={'enable_thinking': False})
+        if v62:
+            from .role_grammar import bounded_grammar
+            request['structured_outputs'] = dict(grammar=bounded_grammar(schema))
+        else:
+            request['response_format'] = schema_format
         if inkling_fast:
             request.update(chat_template_kwargs=INKLING_FAST_TEMPLATE, thinking_token_budget=256)
         elif self.model == INKLING_MODEL_NAME:
@@ -863,6 +874,8 @@ class Roles:
             started = time.time()
             intent_data = dict(request=request, requested_at=started, policy_hash=policy_hash,
                                model_fingerprint=self.identity, public_hash=public_hash, role=role)
+            if v62:
+                intent_data['role_schema'] = schema
             if full_window:
                 intent_data.update(local_prompt_tokens=n, job=self._job.path)
             if (self._job.path or '').startswith(('batch/jobs/plans/', 'batch/jobs/proposals/',
@@ -896,7 +909,12 @@ class Roles:
         try:
             decoded = decode_role_response(result, self.model)
             from .v5_role_facts import validate_response
-            validate_response(role, user, decoded, request['response_format']['json_schema']['schema'])
+            if v62:
+                from jsonschema import Draft202012Validator
+                error = next(Draft202012Validator(schema).iter_errors(decoded), None)
+                if error:
+                    raise ContractError(f'Invalid {role} output at {list(error.absolute_path)} ({error.validator})')
+            validate_response(role, user, decoded, schema)
             if role in ('review', 'diagnose'):
                 decoded = _review_findings(decoded, user['evidence'])
         except ContractError as exc:
@@ -914,9 +932,17 @@ class Roles:
 
     def _review(self, role, evidence, correction=None, *, focus=None, policy_hash=None):
         system = DIAGNOSE + '\n' + REVIEW_RUBRIC.partition('\nVerdicts:')[0]
+        typed_facts = False
         if 'development_evidence' in evidence:
-            from .v5_role_facts import FACT_GUIDE
-            system += ('\n' + FACT_GUIDE + ' Return checked_facts separately. Use interpretation in place of observation in each finding; these are interpretations '
+            from .v5_role_facts import SCOPED_VERSION, guide
+            typed_facts = evidence['development_evidence']['version'] == SCOPED_VERSION
+            if typed_facts:
+                system += ('\n' + guide(evidence['development_evidence']) +
+                           ' For each finding, use interpretation and select one or two evidence_ids. '
+                           'For a measured score or an individual case select its scoped ID directly. '
+                           'The host binds it to the matching evidence source. Use at most four findings.')
+            else:
+                system += ('\n' + guide(evidence['development_evidence']) + ' Return checked_facts separately. Use interpretation in place of observation in each finding; these are interpretations '
                        'of the cited evidence. For each finding cite up to two matching development fact IDs in fact_ids. At most 4 findings, 220 characters and 3 references each.')
         limit = self.context - self.role_settings[role][1]
         if focus is not None:
@@ -926,7 +952,7 @@ class Roles:
         # evidence. Reserve the bounded correction receipt on both attempts.
         from .panel import V6_PROTOCOL
         v6_diagnosis = role == 'diagnose' and getattr(self, 'protocol', None) == V6_PROTOCOL
-        if v6_diagnosis:
+        if v6_diagnosis and not typed_facts:
             system += ('\nWhen citing a displayed inquiry success or failure, use the record_fact_ids on that case '
                        'in the finding.fact_ids. These identify its exact episode. Family score IDs measure group totals. '
                        'Use checked_facts separately for readings of the scoped fact table.')
@@ -1266,30 +1292,36 @@ class Roles:
         from .panel import STORAGE_EVOLUTION_PROTOCOLS, MEMORY_PROTOCOLS
         from phase1_codegen.alfworld_goal import GOAL_CONTRACT, bind_opening_goal
         from phase1_codegen.memory import canonical
-        from phase1_codegen.storage_budget import STORAGE_VERSION, family_capacity, storage_budget
+        from phase1_codegen.storage_budget import ENVIRONMENT_FAMILIES, STORAGE_VERSION, family_capacity, storage_budget
 
         variable_storage = getattr(self, 'protocol', None) in STORAGE_EVOLUTION_PROTOCOLS
+        environment = getattr(getattr(self, 'native', None), 'environment', 'alfworld')
+        family = 'cool' if environment == 'alfworld' else min(ENVIRONMENT_FAMILIES[environment])
         try:
             program = Program(source)
             if variable_storage:
-                capacity = family_capacity(source, 'cool')
+                capacity = family_capacity(source, family, environment)
         except Rejected as exc:
             raise ContractError(str(exc), draft=source) from exc
         visible = {'obs': '', 'actions_list': []}
-        fields = dict(task_id='contract', family='synthetic', environment='alfworld',
+        fields = dict(task_id='contract', family='synthetic', environment=environment,
                       memory_scope='family', memory_hook_version=HOOK_VERSION)
         if variable_storage:
-            fields.update(family='cool', storage_budget_version=STORAGE_VERSION)
+            fields.update(family=family, storage_budget_version=STORAGE_VERSION)
         start = {'visible': visible}
-        if getattr(self, 'protocol', None) in MEMORY_PROTOCOLS:
+        if environment == 'alfworld' and getattr(self, 'protocol', None) in MEMORY_PROTOCOLS:
             fields['alfworld_goal_contract'] = GOAL_CONTRACT
             visible = {'obs': 'Your task is to: cool the synthetic item.', 'actions_list': ['look']}
             start = {'visible': visible, 'step': 0}
             if bind_opening_goal(start)['status'] != 'bound':
                 raise RuntimeError('Invalid public opening in the ALFWorld preflight fixture')
+        if environment != 'alfworld':
+            visible = {'obs': 'Synthetic public observation.', 'goal': 'Synthetic public goal.'}
+            start = {'visible': visible, 'step': 0}
         steps = [('task_start', start), ('before_action', {'visible': visible, 'attempt': 0}),
                  ('after_observation', {'visible': visible, 'attempt': 0, 'action': 'look'}),
-                 ('task_end', {'experience': dict(fields, goal=start.get('goal', ''), history=[], score=0, done=False)})]
+                 ('task_end', {'experience': dict(fields, goal=start.get('goal', visible.get('goal', '')), history=[],
+                                                score=None if environment in ('hotpotqa', 'apps') else 0, done=False)})]
         state, session = {}, {}
         for kind, event in steps:
             if variable_storage:
@@ -1303,6 +1335,11 @@ class Roles:
             except WorkerStartupError:
                 raise
             except Rejected as exc:
+                from phase1_codegen.program import nullable_terminal_violation
+                if (getattr(self, 'implementation_version', None) == 'evomemory-v6.2'
+                        and nullable_terminal_violation(exc, dict(event, type=kind))):
+                    raise ContractError('Public terminal score may be null; candidate used a numeric operation on None. '
+                                        'Handle the documented nullable public event.', draft=source) from exc
                 if _output_contract_error(exc):
                     raise ContractError(str(exc), draft=source) from exc
                 return

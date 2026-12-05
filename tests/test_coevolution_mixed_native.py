@@ -42,10 +42,10 @@ def test_frozen_panel_entry_rejects_a_cross_family_snapshot(tmp_path, monkeypatc
         def bind_panel(self, key, tasks, seeds, source, bank, outcomes):
             game, = tasks
             outcome, = outcomes
-            outcome.update(family=game["family"])
+            outcome.update(family=game["family"], environment="alfworld")
             outcome["evidence"]["stored_tokens_before"] = 0
             source_hash = sha256(source.encode()).hexdigest()
-            before = dict(program_hash=source_hash, state_wire="{}", context_wire='{"family":"clean"}',
+            before = dict(program_hash=source_hash, state_wire="{}", context_wire='{"environment":"alfworld","family":"clean"}',
                           capacity=512, read_budget=64, top_k=5, memory_scope="family",
                           source_log_hash=digest([]), stored_tokens=0, family=None, families=[])
             before["memory_hash"] = self._memory_hash(before)

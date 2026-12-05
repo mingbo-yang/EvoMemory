@@ -302,14 +302,30 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(all(r['physical'] is False for r in self.rows(broker)))
         self.assertTrue(all(r['inference_attempted'] is False for r in self.rows(broker)))
 
+    def test_character_overflow_has_measured_receipt_before_generation(self):
+        from rsi_paired.v51_resource_repair import repair_instruction, storage_measurement
+        broker = self.broker()
+        client = FakeClient()
+        broker.client = client
+        with self.assertRaisesRegex(Rejected, 'character budget') as raised:
+            broker.call(GENERATION_MODEL, {'prompt': 'z' * 8193}, operation='event')
+        details = dict(raised.exception.budget_violation, family='hotpotqa', event='task_start', step=0)
+        measurement = storage_measurement(dict(ok=False, budget_violation=details), None, extended=True)
+        self.assertEqual(measurement, dict(stage='preparation', family='hotpotqa', event='task_start', step=0,
+                                           counter='model_call_prompt_characters', used=8193, limit=8192))
+        self.assertIn('auxiliary text model input overflow', repair_instruction(measurement))
+        self.assertEqual(client.requests, [])
+
     def test_generation_token_limit_rejects_without_http_and_without_hidden_retry(self):
         self.tokenizer.count = capabilities.LIMITS['max_generation_input_tokens'] + 1
         broker = self.broker()
         client = FakeClient()
         broker.client = client
         for _ in range(2):
-            with self.assertRaisesRegex(Rejected, '2048-token budget'):
+            with self.assertRaisesRegex(Rejected, '2048-token budget') as raised:
                 broker.call(GENERATION_MODEL, {'prompt': 'bounded characters'}, operation='event')
+            self.assertEqual(raised.exception.budget_violation,
+                             dict(counter='model_call_input_tokens', used=2049, limit=2048))
         self.assertEqual(client.requests, [])
         self.assertEqual(len(self.tokenizer.seen), 1)
         self.assertTrue(all(r['physical'] is False for r in self.rows(broker)))

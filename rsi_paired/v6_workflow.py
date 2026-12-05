@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import v6_independent
 from .panel import save_registration
 from .v6_experience import round_experience
 from .workflow import _Journal, _lock, _public_episode, _read, _seed, _validate_score, digest
@@ -151,6 +152,22 @@ def evolve_round(stage, manifest, arm, index, start, prior_feedback, api, native
     confirmed = _evaluate(journal, native, 'revalidation', locked['confirm'], inputs, batch['confirm'], seed)
     confirm_scores = _scores(confirmed)
     decision = choose(locked, confirm_scores)
+    review_receipt = None
+    if 'independent_review' in manifest:
+        blocks = manifest['independent_review']['blocks']
+        sources = {key: value[0] for key, value in inputs.items()}
+        plan = v6_independent.plan_review(journal.root, parent, decision['selected'], confirmed, sources,
+                                          blocks, start.get('review_blocks_used', 0))
+        journal.seal('independent_plan', plan)
+        checked = {}
+        if plan['block'] is not None:
+            checked = _evaluate(journal, native, 'independent', [parent, decision['selected']],
+                                inputs, blocks[plan['block']], _seed(manifest['seed'], 'review-block', plan['block']))
+        review_scores = _scores(checked)
+        selected = v6_independent.resolve(plan, review_scores)
+        review_receipt = dict(plan_hash=digest(plan), scores=review_scores, selected=selected)
+        journal.seal('independent_result', review_receipt)
+        decision = dict(decision, selected=selected)
     journal.seal('decision', dict(**decision, scores=confirm_scores, locked_hash=digest(locked)))
     selected = decision['selected']
     selected_branch = confirmed[selected]
@@ -161,6 +178,9 @@ def evolve_round(stage, manifest, arm, index, start, prior_feedback, api, native
     feedback = dict(round=index + 1, evidence_ids=['screen', 'confirm', 'decision'], mechanisms=mechanisms,
                     screen=_public(screened), confirm=_public(confirmed), retained_branch=decision['retained_branch'],
                     decision=decision, shortlist=locked)
+    if review_receipt is not None:
+        from .v62_behavior import record_behavior
+        feedback['candidate_behavior'] = record_behavior(journal, inputs, screened, parent)
     proposals = journal.root / 'v6_proposals.json'
     if proposals.exists():
         feedback['proposal_groups'] = {b: row['group'] for b, row in _read(proposals)['branches'].items()}
@@ -178,6 +198,8 @@ def evolve_round(stage, manifest, arm, index, start, prior_feedback, api, native
                  parent=parent, confirmed_tasks=len(additions), feedback_hash=digest(feedback))
     new = dict(arm=arm, mechanism=inputs[selected][0], memory=selected_branch['memory'], **retained,
                ledger=state['ledger'] + additions, history=state['history'] + [entry], pending=pending)
+    if review_receipt is not None:
+        new['review_blocks_used'] = plan['used_before'] + int(plan['block'] is not None)
     journal.seal('commit', dict(state=new, state_hash=digest(new), selected_branch_hash=digest(selected_branch)))
     return new
 
@@ -223,12 +245,73 @@ def audit_scoring(stage, manifest, index):
                             fingerprint=fingerprint, tasks=tasks, seeds=_seeds(seed, 'bootstrap', tasks), stage='boot')
 
 
-def _bound_selected(batch, manifest, index, commit):
+def _audit_independent(batch, manifest, index, locked, decision, start, state):
+    from .v6_native import verify_saved_branch
+    parent, child = locked['parent'], decision['selected']
+    blocks = manifest['independent_review']['blocks']
+    sources = {parent: start['mechanism']}
+    if child != parent:
+        slot = locked['mechanisms'][child]['labels'][0]
+        from .v6_experience import _source
+        sources[child] = _source(batch, slot, locked['mechanisms'][child]['source_hash'])
+    keys = list(sources)
+    if any(digest(sources[key]) != locked['mechanisms'][key]['source_hash'] for key in keys):
+        raise ValueError('Independent review source differs from locked mechanism')
+    original = batch/'jobs/revalidation'
+    confirmed = {k: _read(original/k/'result.json')['outcome']['value'] for k in keys}
+    plan = v6_independent.plan_review(batch, parent, child, confirmed, sources, blocks,
+                                      start.get('review_blocks_used', 0))
+    scheduled = plan['block'] is not None
+    if (_read(batch/'independent_plan.json') != plan
+            or state['review_blocks_used'] != plan['used_before'] + int(scheduled)):
+        raise ValueError('Independent review trigger or cumulative block count changed')
+    jobs = batch/'jobs/independent'
+    expected = set(keys) if scheduled else set()
+    if {p.parent.name for p in jobs.glob('*/result.json')} != expected:
+        raise ValueError('Independent review evaluated an unregistered pair')
+    scores = {}
+    if scheduled:
+        tasks = blocks[plan['block']]
+        seeds = _seeds(_seed(manifest['seed'], 'review-block', plan['block']), 'independent', tasks)
+        fingerprint = _read(batch.parent/'runtime.json')['native_fingerprint']
+        for key in keys:
+            trial = jobs/key
+            job = _read(trial/'result.json')
+            if not job['outcome']['ok'] or digest(job['outcome']) != job['outcome_hash']:
+                raise ValueError('Independent review result failed integrity check')
+            branch = job['outcome']['value']
+            verify_saved_branch(branch, job=trial/'private', native_root=batch.parent/'native',
+                                fingerprint=fingerprint, tasks=tasks, seeds=seeds,
+                                stage='independent', mechanism_key=key, source=sources[key])
+            before = _read(original/key/'private/branch-request.json')
+            fresh = _read(trial/'private/branch-request.json')
+            if any(before[field] != fresh[field] for field in (
+                    'mechanism_key', 'program_hash', 'initial', 'learning_prefix', 'native')):
+                raise ValueError('Independent review used different inputs from original confirmation')
+            scores[key] = sum(row['score'] for row in branch['rows'])
+    selected = v6_independent.resolve(plan, scores)
+    if _read(batch/'independent_result.json') != dict(plan_hash=digest(plan), scores=scores, selected=selected):
+        raise ValueError('Independent review decision differs from its paired native scores')
+    return dict(decision, selected=selected)
+
+
+def _bound_selected(batch, manifest, index, commit, start):
     locked = _read(batch / 'shortlist.json')
     saved = _read(batch / 'decision.json')
     tasks = manifest['rounds'][index]['confirm']
     proof = {name: locked[name] for name in ('parent', 'challenger', 'champions', 'compare_roles', 'confirm')}
     decision = choose(proof, saved['scores'])
+    if 'independent_review' in manifest:
+        decision = _audit_independent(batch, manifest, index, locked, decision, start, commit['state'])
+        retained = start['pending']['roles'] if decision['retained_branch'] == 'pending' else _policies(start)
+        if _policies(commit['state']) != retained:
+            raise ValueError('Deployed role combination differs from the original confirmation comparison')
+        samples = _read(batch/'feedback.json')['candidate_behavior']
+        keys = set(locked['mechanisms']) - {locked['parent']}
+        files = {p.stem: p for p in (batch/'candidate_behavior').glob('*.json')}
+        if (set(samples) != keys or files.keys() != keys
+                or any(digest(_read(files[key])) != samples[key]['receipt_hash'] for key in keys)):
+            raise ValueError('Candidate behavior receipts differ from the original screen evidence')
     if (saved != dict(**decision, scores=saved['scores'], locked_hash=digest(proof))
             or commit['state']['history'][-1]['decision'] != decision):
         raise ValueError('Deployed decision differs from the locked comparison')
@@ -263,7 +346,7 @@ def _bound(stage, manifest, arm, index, start, feedback, *, verify_native=True):
             or len(state['history']) != index + 1 or state['history'][-1]['feedback_hash'] != digest(current_feedback)
             or seal != _round_seal(stage)):
         raise ValueError(f'Invalid v6 checkpoint or receipts at {stage}')
-    _bound_selected(batch, manifest, index, commit)
+    _bound_selected(batch, manifest, index, commit, start)
     if verify_native:
         audit_scoring(stage, manifest, index)
     return state, current_feedback
@@ -273,7 +356,7 @@ def _round_seal(stage):
     from evomem.common import file_hash
     files = ['runtime.json', 'costs.json', 'batch/round_input.json', 'batch/shortlist.json',
              'batch/decision.json', 'batch/feedback.json', 'batch/commit.json', 'batch/modification_experiences.json']
-    for name in ('role_revision', 'v6_proposals'):
+    for name in ('role_revision', 'v6_proposals', 'independent_plan', 'independent_result'):
         if (stage / f'batch/{name}.json').exists():
             files.append(f'batch/{name}.json')
     reflection = 'batch/duplicate_reflections/round_end.json'
@@ -286,10 +369,12 @@ def _register(root, cfg, manifest, arm):
     from .family_campaign import _configuration
     from .v6_panel import validate_manifest
     validate_manifest(manifest)
+    if 'frozen_workers' in cfg and (type(cfg['frozen_workers']) is not int or cfg['frozen_workers'] < 1):
+        raise ValueError('frozen_workers must be a positive integer')
     save_registration(root / 'registration.json', manifest)
     save_registration(root / 'configuration.json', _configuration(cfg))
     save_registration(root / arm / 'identity.json', dict(arm=arm, manifest_hash=digest(manifest), model_hash=digest(cfg),
-                                                        implementation_version=IMPLEMENTATION_VERSION))
+                                                        implementation_version=manifest.get('implementation_version', IMPLEMENTATION_VERSION)))
 
 
 def run_arm(root, cfg, manifest, arm='D'):
@@ -312,6 +397,11 @@ def run_arm(root, cfg, manifest, arm='D'):
                 print(f'v6 arm {arm} round {index+1}/{len(manifest["rounds"])}', flush=True)
                 bootstrap = manifest['bootstrap'] if index == 0 else []
                 tasks = bootstrap + batch['screen'] + batch['confirm']
+                if 'independent_review' in manifest:
+                    blocks = manifest['independent_review']['blocks']
+                    used = state.get('review_blocks_used', 0)
+                    if used < len(blocks):
+                        tasks += blocks[used]
                 with open_stage(stage, cfg, manifest, tasks,
                                 arm=arm, learning_archive=archive) as api:
                     evolve_round(stage, manifest, arm, index, state, feedback, api,
@@ -338,7 +428,8 @@ def run_frozen(root, cfg, manifest, arm='D'):
     from .campaign import _native_panel
     from .family_campaign import _final_comparison
     from .runner import initial_state, open_stage
-    if manifest.get('scope') != 'formal':
+    interactive = 'environment' in manifest
+    if manifest.get('scope') != 'formal' and not (interactive and manifest.get('scope') == 'engineering'):
         raise ValueError('Frozen evaluation requires a completed formal v6 registration')
     root = Path(root).resolve()
     with _lock(root / arm):
@@ -355,9 +446,11 @@ def run_frozen(root, cfg, manifest, arm='D'):
         tasks = manifest['final']
         save_registration(final / 'frozen.json', dict(**completion, panel_hash=digest(tasks),
                                                      initial_memory='empty', final_memory='empty'))
-        with open_stage(final, cfg, manifest, [manifest['bootstrap'][0], *tasks], arm=arm) as api:
+        with open_stage(final, cfg, manifest, [manifest['bootstrap'][0], *tasks], arm=arm, frozen=True) as api:
             rows, costs = _native_panel(final, api, [initial, state], tasks, manifest['seed'], arms=['initial', 'final'])
         summary = dict(results=rows, costs=costs, comparison=_final_comparison(rows, tasks))
+        if interactive:
+            summary.update(environment=manifest['environment'], scope=manifest['scope'])
         save_registration(final / 'summary.json', summary)
         save_registration(final / 'complete.json', dict(summary_hash=digest(summary)))
         return summary

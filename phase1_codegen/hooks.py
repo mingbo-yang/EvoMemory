@@ -11,8 +11,9 @@ from .alfworld_goal import AlfworldGoalError, GOAL_CONTRACT, bind_opening_goal
 from .memory import bound_readout, canonical, digest
 from .policy import GeneratedBudgetExceeded, Rejected, archive_copy, json_copy
 from .storage_budget import storage_budget
-from .program import WorkerStartupError
-from .protocol import EVENTS, HOOK_VERSION as VERSION, HookLimits, WRITE_FIELDS, HOOK_BUDGET_COUNTERS
+from .program import WorkerStartupError, nullable_terminal_violation
+from .protocol import (EVENTS, HOOK_VERSION as VERSION, HookLimits, WRITE_FIELDS, HOOK_BUDGET_COUNTERS,
+                       PRIVATE_TERMINAL_SCORE_ENVIRONMENTS)
 
 
 class HookSession:
@@ -140,9 +141,15 @@ class HookSession:
             row.update(status='rejected', error_type=type(exc).__name__, error=str(exc))
             if isinstance(exc, GeneratedBudgetExceeded) and exc.resource_exit is not None:
                 row['resource_exit'] = json_copy(exc.resource_exit)
+            if isinstance(exc, GeneratedBudgetExceeded) and hasattr(exc, 'budget_violation'):
+                row['budget_violation'] = dict(exc.budget_violation)
             if isinstance(exc, GeneratedBudgetExceeded) and 'budget_violation' in row:
                 exc.budget_violation = dict(row['budget_violation'], event=kind,
                                             position=row['sequence'], step=event.get('step'))
+            violation = nullable_terminal_violation(exc, event)
+            if violation:
+                exc.public_event_violation = dict(violation, event=kind, step=event.get('step'))
+                row['public_event_violation'] = exc.public_event_violation
             if isinstance(exc, WorkerStartupError):
                 row['infrastructure_details'] = json_copy(exc.details)
             self.failed = True
@@ -205,6 +212,21 @@ class HookSession:
                     events=archive_copy(self.trace))
 
 
+def public_terminal_experience(episode):
+    """Reconstruct only the task-end fields exposed by the registered native environment."""
+    terminal = {key: episode[key] for key in WRITE_FIELDS if key in episode}
+    env = episode.get('environment')
+    if env in {'apps', 'hotpotqa', 'webshop'} and episode.get('executor') == f'baseline.environments.{env}.Game':
+        feedback = episode['public_feedback']
+        if env in PRIVATE_TERMINAL_SCORE_ENVIRONMENTS and feedback is not None:
+            raise Rejected('Private judge score in terminal Hook feedback')
+        if env == 'webshop' and feedback is not None and (
+                type(feedback) not in (int, float) or not 0 <= feedback <= 1):
+            raise Rejected('Invalid native WebShop terminal feedback')
+        terminal['score'] = feedback
+    return terminal
+
+
 def replay_episode(memory, experience):
     """New hook traces replay exact visible events; older logs use end ingestion.
 
@@ -238,7 +260,7 @@ def replay_episode(memory, experience):
     for key in ('task_id', 'family', 'environment'):
         if type(experience.get(key)) is not str or not experience[key]:
             raise Rejected('Hook replay requires explicit task/family/environment provenance')
-    native = {key: experience[key] for key in WRITE_FIELDS if key in experience}
+    native = public_terminal_experience(experience)
     terminal = events[-1].get('experience')
     if (type(terminal) is not dict or digest(terminal) != digest(native)
             or native.get('error')):

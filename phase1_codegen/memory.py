@@ -110,10 +110,10 @@ class CodeMemory:
             self._context['model_catalog'] = capabilities.describe()
         self.variable_storage = variable_storage
         if variable_storage:
-            if (self._context.get('environment') != 'alfworld' or self._context.get('memory_scope') != 'family'
+            if (not self._context.get('environment') or self._context.get('memory_scope') != 'family'
                     or self._context.get('storage_budget_version', STORAGE_VERSION) != STORAGE_VERSION):
                 raise Rejected('Invalid variable storage context')
-            self.capacity = family_capacity(program.source, self._context.get('family'))
+            self.capacity = family_capacity(program.source, self._context.get('family'), self._context['environment'])
             self._context['storage_budget_version'] = STORAGE_VERSION
         elif 'storage_budget_version' in self._context:
             raise Rejected('Variable storage snapshot requires the registered storage protocol')

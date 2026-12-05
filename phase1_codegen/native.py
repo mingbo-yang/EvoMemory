@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 
 from evomem.alma_backend import ALMARunner, experience
+from evomem.inkling_alfworld import logical_actor_rows
 from evomem.actor_transport import ACTOR_CONTEXT_TOKENS
 from evomem.common import BASE_URL, MODEL_NAME, ROOT, RUN as OLD, append, digest, file_hash, write
 from .outcomes import reported_score
@@ -103,7 +104,7 @@ class EpisodeMemory:
         result = copy.deepcopy(episode)
         memory = self.memory
         try:
-            actor_rows = self.actor_rows()
+            actor_rows = logical_actor_rows(self.actor_rows())
             if self.environment == 'textworld':
                 from .textworld_input import summarize_goal_delivery
                 receipt = summarize_goal_delivery(actor_rows, task_goal)
@@ -277,7 +278,8 @@ class NativeEvaluator:
     step_limit = 30
 
     def __init__(self, root, tasks, tokenizer, model_fingerprint, context=None, *, capabilities=None,
-                 base_url=BASE_URL, model_name=MODEL_NAME, actor_parameters=None, context_tokens=ACTOR_CONTEXT_TOKENS):
+                 base_url=BASE_URL, model_name=MODEL_NAME, actor_parameters=None, context_tokens=ACTOR_CONTEXT_TOKENS,
+                 baseline_alfworld=False, inkling_alfworld_example=None):
         import scripts.alma_feasibility as dependency
         from .local_service import make_local_llm
 
@@ -302,7 +304,8 @@ class NativeEvaluator:
         try:
             dependency.stage = stage.stage
             self.runner = CodeALMARunner(self.llm, tokenizer, self.ledger, self.tasks,
-                                         actor_parameters=actor_parameters, context_tokens=context_tokens)
+                                         actor_parameters=actor_parameters, context_tokens=context_tokens,
+                                         baseline_alfworld=baseline_alfworld, inkling_alfworld_example=inkling_alfworld_example)
             for task in self.tasks:
                 staged_game = self.runner.layout / 'data/alfworld' / task['archive_member']
                 if file_hash(staged_game) != task['game_sha256']:
@@ -324,7 +327,10 @@ class NativeEvaluator:
             environment='alfworld',
             actor_parameters=self.runner.actor_parameters,
             actor_context_tokens=context_tokens,
+            actor_baseline_alfworld=baseline_alfworld,
+            inkling_alfworld_example=inkling_alfworld_example,
             actor_transport_hash=file_hash(ROOT / 'evomem/actor_transport.py'),
+            inkling_recovery_hash=file_hash(ROOT / 'evomem/inkling_alfworld.py'),
             model_fingerprint=model_fingerprint,
             model_name=model_name,
             model_endpoint=base_url,

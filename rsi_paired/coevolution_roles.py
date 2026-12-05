@@ -103,14 +103,14 @@ limited observations from causal evidence. Seek a transferable memory behavior a
 memorizing benchmark tasks, solutions or action sequences."""
 
 
-def paired_family_outcomes(parent_rows, candidate_rows):
+def paired_family_outcomes(parent_rows, candidate_rows, *, families=MIXED_FAMILIES):
     """Count paired improvements and regressions on the same ordered native tasks."""
     effects = {}
     seen = set()
     for parent, candidate in zip(parent_rows, candidate_rows, strict=True):
         family, task = parent['family'], parent['task_id']
         if (task != candidate['task_id'] or family != candidate['family'] or task in seen
-                or family not in MIXED_FAMILIES or parent['score'] not in (0, 1)
+                or family not in families or parent['score'] not in (0, 1)
                 or candidate['score'] not in (0, 1)):
             raise ValueError('Mixed-family outcomes require unique, aligned native binary scores')
         seen.add(task)
@@ -124,11 +124,11 @@ def paired_family_outcomes(parent_rows, candidate_rows):
     return effects
 
 
-def _learning_counts(rows):
+def _learning_counts(rows, *, families=MIXED_FAMILIES):
     counts = {}
     for row in rows:
         family = row['family']
-        if family not in MIXED_FAMILIES or row['score'] not in (0, 1):
+        if family not in families or row['score'] not in (0, 1):
             raise ValueError('Expected a registered family and a native binary score')
         record = counts.setdefault(family, dict(tasks=0, successes=0))
         record['tasks'] += 1
@@ -150,7 +150,7 @@ def _interleave(groups):
     return (item for batch in zip_longest(*groups) for item in batch if item is not None)
 
 
-def mixed_review_view(evidence):
+def mixed_review_view(evidence, *, families=MIXED_FAMILIES):
     """One deterministic public view for both policies, with all registered outcomes."""
     displayed, learning, slots = {}, defaultdict(list), {}
     for key, row in evidence.items():
@@ -160,7 +160,7 @@ def mixed_review_view(evidence):
             slots[key] = row
         else:
             displayed[key] = deepcopy(row)
-    by_family = {f: defaultdict(list) for f in MIXED_FAMILIES}
+    by_family = {family: defaultdict(list) for family in families}
     prefix = 'rsi-alfworld/'
     def shown_id(row):
         return row['task_id'].removeprefix(prefix)
@@ -202,7 +202,7 @@ def mixed_review_view(evidence):
                 shown[k + '_omitted_hash'] = digest(record[k])
         if 'evaluation' in record:
             rows = record['evaluation']
-            outcomes[key] = paired_family_outcomes(base, rows)
+            outcomes[key] = paired_family_outcomes(base, rows, families=families)
             shown['evaluation'] = _score_table(rows)
             for i, row in enumerate(rows):
                 delta = row['score'] - base[i]['score']
@@ -212,10 +212,20 @@ def mixed_review_view(evidence):
             outcomes[key] = None
         displayed[key] = shown
     displayed['mixed.family_outcomes'] = dict(
-        learning=_learning_counts([row for group in learning.values() for _, row in group]),
+        learning=_learning_counts([row for group in learning.values() for _, row in group], families=families),
         candidates=outcomes)
-    families = []
-    for i, family in enumerate(MIXED_FAMILIES):
+    typed = evidence.get('development_evidence', {})
+    if typed.get('version') == v5_role_facts.SCOPED_VERSION:
+        displayed['mixed.family_outcomes']['learning'] = typed['family_scores']['learning']
+        displayed['mixed.family_outcomes']['scope'] = 'full most recent published learning batch'
+        for family in learning:
+            citation = displayed['learning.' + family]
+            citation['scope'] = 'sampled episodes; full_learning is the full most recent batch'
+            citation['full_learning'] = typed['family_scores']['learning'].get(family)
+            citation['record_fact_ids'] = [row['id'] for row in typed['records'] if row['family'] == family
+                and shown_id(row) in citation['tasks']]
+    witness_groups = []
+    for i, family in enumerate(families):
         queues = by_family[family]
         # Within a family, favor a complete delivery/action/feedback chain over
         # an episode where the Actor receipt could not be verified.
@@ -227,10 +237,10 @@ def mixed_review_view(evidence):
         streams = [list(_interleave([queues[key] for key in gates])), list(_interleave(learned))]
         if i % 2:
             streams.reverse()
-        families.append(list(_interleave(streams)))
+        witness_groups.append(list(_interleave(streams)))
     # Alternate learning and scored strata even when the context admits only
     # one witness per family. All scores remain visible in their original order.
-    witnesses = dict(_interleave(families))
+    witnesses = dict(_interleave(witness_groups))
     body = dict(evidence_layout='mixed_families_v1', evidence_source_hash=digest(evidence),
                 evidence=displayed, native_task_prefix=prefix,
                 row_format='Scores are binary in task order. Native score equals score and status is completed '
@@ -281,6 +291,9 @@ def seal_role_decision(component, packet, decision, *, host_target):
         raise ContractError(f'Invalid {component} self-revision decision')
     sealed = dict(decision, target_components=targets,
                   evidence_ids=_evidence_ids(decision['evidence_ids'], packet['evidence_ids']))
+    facts = packet.get('development_evidence', {})
+    if facts.get('version') == v5_role_facts.SCOPED_VERSION:
+        sealed['checked_facts'] = v5_role_facts.checked_measurements(decision['checked_facts'], facts)
     if audited:
         sealed['assessments'] = validate_assessments(decision['assessments'], packet)
     return sealed
@@ -295,8 +308,19 @@ class CoevolutionRolesMixin:
     role_settings = {**ROLE_SETTINGS, 'reviewer_decide': (0, 4096),
                      'reviewer_revise': ROLE_SETTINGS['revise']}
 
-    mixed_review_instruction = MIXED_GUIDE
-    mixed_review_view = staticmethod(mixed_review_view)
+    @property
+    def mixed_review_instruction(self):
+        families = getattr(self, 'registered_families', ())
+        if not families:
+            return MIXED_GUIDE
+        return MIXED_GUIDE.replace('all six ALFWorld\nfamilies.', 'the registered task families (' + ', '.join(families) + ').')
+
+    @property
+    def score_families(self):
+        return getattr(self, 'registered_families', MIXED_FAMILIES)
+
+    def mixed_review_view(self, evidence):
+        return mixed_review_view(evidence, families=self.score_families)
 
     @property
     def mixed_families(self):
@@ -364,10 +388,10 @@ class CoevolutionRolesMixin:
         return self._diagnose_policy(reviewer, evidence)
 
     def _diagnose_policy(self, reviewer, evidence, *, correction=None):
-        if getattr(self, 'development_facts', False):
+        if getattr(self, 'development_facts', False) and evidence.get('development_evidence', {}).get('version') != v5_role_facts.SCOPED_VERSION:
             rows = [row for key, row in evidence.items() if key.startswith('learning.')]
-            panels = {'learning': _learning_counts(rows)}
-            panels.update({key: _learning_counts(row['evaluation']) for key, row in evidence.items()
+            panels = {'learning': _learning_counts(rows, families=self.score_families)}
+            panels.update({key: _learning_counts(row['evaluation'], families=self.score_families) for key, row in evidence.items()
                            if key.startswith('primary.') and 'evaluation' in row})
             phase = 'paired_diagnosis' if any(k.startswith('primary.') for k in evidence) else 'primary_diagnosis'
             from .panel import V6_PROTOCOL
@@ -468,7 +492,7 @@ class CoevolutionRolesMixin:
         if component == 'reviewer' and 'claims' in packet:
             system += '\n' + REVIEWER_AUDIT
         if 'development_evidence' in packet:
-            system += ('\n' + v5_role_facts.FACT_GUIDE + ' Reason and expected_effect are interpretation and prediction. '
+            system += ('\n' + v5_role_facts.guide(packet['development_evidence']) + ' Reason and expected_effect are interpretation and prediction. '
                        'Use at most 240 characters and 3 citations; each assessment rationale is at most 160 characters.')
         decision, _ = self._call(role, system + reflection, user, self.seed, policy_hash=digest(policy))
         return seal_role_decision(component, packet, decision, host_target=host_target)
@@ -487,7 +511,7 @@ class CoevolutionRolesMixin:
                 reflection += ('\nCorrect the recorded error. Apply the same sealed decision to the current '
                                'strategy; supply only the fields you intend to change.')
         if facts is not None:
-            reflection += ('\n' + v5_role_facts.FACT_GUIDE + ' Return checked_facts separately from the revised '
+            reflection += ('\n' + v5_role_facts.guide(facts) + ' Return checked_facts separately from the revised '
                            'policy. Keep window-specific fact IDs in checked_facts only; never embed them in the reusable prompt or code. The prompt is prospective guidance, at most 600 characters.')
         if component == 'reviewer':
             if 'claims' in packet:
@@ -514,7 +538,7 @@ class CoevolutionRolesMixin:
                 reflection += '\nUse the cited evidence, reason and expected effect from your sealed decision.'
             guidance = REVISE + '\n' + v5_roles.REVISE_GUIDANCE if getattr(self, 'v5_enabled', False) else EVOLVER_REVISE
             if getattr(self, 'protocol', None) in STORAGE_EVOLUTION_PROTOCOLS:
-                guidance += '\n' + v5_roles.STORAGE_GUIDANCE
+                guidance += '\n' + v5_roles.storage_guidance(self)
             if facts is not None:
                 outputs = 'checked_facts and edit' if edit_contract else 'code_lines, prompt and checked_facts'
                 guidance = (guidance.replace('with exactly code and prompt', 'with ' + outputs)

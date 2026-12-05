@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from evomem.actor_transport import ACTOR_CONTEXT_TOKENS
+from evomem.inkling_alfworld import logical_actor_rows, verified_budget_failure
 from evomem.common import append, digest, file_hash, read, write
 from phase1_codegen.alfworld_goal import AlfworldGoalError, GOAL_CONTRACT, bind_opening_goal
 from phase1_codegen.hooks import replay_episode
@@ -19,7 +20,7 @@ from phase1_codegen.outcomes import candidate_hook_failure
 from phase1_codegen.policy import Rejected
 from phase1_codegen.program import BASELINE_SOURCE, Program, WorkerStartupError
 from . import witness
-from .panel import MIXED_PROTOCOLS, NATIVE_PAIRED_PROTOCOLS, STORAGE_EVOLUTION_PROTOCOLS, MEMORY_PROTOCOLS
+from .panel import V6_PROTOCOL, MIXED_PROTOCOLS, NATIVE_PAIRED_PROTOCOLS, STORAGE_EVOLUTION_PROTOCOLS, MEMORY_PROTOCOLS
 from .workflow import LearningMechanismError, PROTOCOL, _read, _sync_directory, _write
 
 
@@ -68,6 +69,8 @@ def learning_failure_evidence(directory, result):
 
 
 def _candidate_error(ep):
+    if ep.get('error') == 'OutputTruncated' and ep.get('actor_output_failures'):
+        return dict(event='actor', error_type=ep['error'], receipts=ep['actor_output_failures'])
     rejected, = (e for e in ep['memory_hook']['events'] if e.get('status') == 'rejected')
     message = rejected['error']
     return dict(event=rejected['event']['type'], step=rejected['event']['step'], error_type=rejected['error_type'],
@@ -104,7 +107,7 @@ def _evidence(ep, before, after, actors, *, episode_hash=None):
                     storage_sample_before=before['state_wire'][:240], storage_sample_after=after['state_wire'][:240],
                     exposed_memory_changes=changes, injected_readouts=samples,
                     events=len(hook.get('events', [])), model_calls=cost['hook_model_calls'],
-                    review_witness=witness.review_witness(ep, actors, episode_hash=episode_hash, bank=before))
+                    review_witness=witness.review_witness(ep, logical_actor_rows(actors), episode_hash=episode_hash, bank=before))
     return evidence, cost
 
 
@@ -121,6 +124,14 @@ def _verify_completed(ep, task, label, seed, actors, before, bank):
     reward = ep['native_recorder']['reward']
     history = ep['history']
     injections = ep['memory_hook']['injections']
+    if 'actor_seed' in task:
+        for step, actor in enumerate(actors):
+            params = actor.get('request_parameters', {})
+            expected_seed = task['actor_seed'] + step
+            if (params.get('seed') != expected_seed or actor['seed'] != expected_seed
+                    or params.get('temperature') != 0 or params.get('top_p') != 1
+                    or digest(dict(params, messages=actor['messages'])) != actor['request_hash']):
+                raise RuntimeError('Actor request differs from its registered task seed or generation parameters')
     if not (ep['task_id'] == task['id'] and ep['family'] == task['family']
             and ep['environment'] == 'alfworld' and ep['phase'] == label
             and ep['executor'] == 'ALMA.Agent_Workflow.run_single_task' and ep['synthetic'] is False
@@ -138,12 +149,31 @@ def _verify_completed(ep, task, label, seed, actors, before, bank):
         raise RuntimeError('ALFWorld actor, native reward or terminal memory receipt failed validation')
 
 
+def native_executor(environment):
+    if environment == 'alfworld':
+        return 'ALMA.Agent_Workflow.run_single_task'
+    if environment in ('hotpotqa', 'webshop', 'apps'):
+        return f'baseline.environments.{environment}.Game'
+    raise ValueError('Unknown native environment')
+
+
+def verify_formal_metrics(episode, row):
+    from benchmarks.formal_native import verify_saved_score
+    return (episode['environment'] == row['environment']
+            and verify_saved_score(episode)
+            and row.get('metrics') == episode['metrics']
+            and episode['score'] == row['native_score'] == row['score'])
+
+
 class Native:
     """Each public bank is a mapping from family to a validated, exact-program snapshot."""
 
+    environment = 'alfworld'
+
     def __init__(self, root, tasks, tokenizer, model_fingerprint, *, base_url, model_name, capabilities=None,
                  learning_archive=None, protocol=PROTOCOL, runtime_root=None, actor_parameters=None,
-                 context_tokens=ACTOR_CONTEXT_TOKENS):
+                 context_tokens=ACTOR_CONTEXT_TOKENS, baseline_alfworld=False, inkling_alfworld_example=None,
+                 formal_environment=None):
         if protocol not in (PROTOCOL, *NATIVE_PAIRED_PROTOCOLS):
             raise ValueError("Unknown ALFWorld evaluation protocol")
         self.root = Path(root).resolve()
@@ -152,19 +182,31 @@ class Native:
         self.capabilities = capabilities
         self.protocol = protocol
         self.learning_archive = Path(learning_archive) if learning_archive is not None else self.root / "learning"
-        environment_context = {'environment': 'alfworld', 'memory_scope': 'family'}
-        if protocol in MEMORY_PROTOCOLS:
-            environment_context['alfworld_goal_contract'] = GOAL_CONTRACT
-        self.engine = NativeEvaluator(self.root if runtime_root is None else runtime_root, tasks, tokenizer, model_fingerprint,
-                                      environment_context,
-                                      capabilities=capabilities, base_url=base_url, model_name=model_name,
-                                      actor_parameters=actor_parameters, context_tokens=context_tokens)
+        runtime_root = self.root if runtime_root is None else runtime_root
+        if formal_environment is None:
+            environment_context = {'environment': 'alfworld', 'memory_scope': 'family'}
+            if protocol in MEMORY_PROTOCOLS:
+                environment_context['alfworld_goal_contract'] = GOAL_CONTRACT
+            self.engine = NativeEvaluator(runtime_root, tasks, tokenizer, model_fingerprint, environment_context,
+                                          capabilities=capabilities, base_url=base_url, model_name=model_name,
+                                          actor_parameters=actor_parameters, context_tokens=context_tokens,
+                                          baseline_alfworld=baseline_alfworld, inkling_alfworld_example=inkling_alfworld_example)
+        else:
+            from benchmarks.formal_native import FormalNativeEvaluator
+            if (protocol != V6_PROTOCOL or formal_environment.get('environment') not in ('webshop', 'hotpotqa', 'apps')
+                    or set(formal_environment) != {'environment', 'registration', 'settings', 'actor_profile'}):
+                raise ValueError('Expected a registered v6 formal native environment')
+            self.environment = formal_environment['environment']
+            self.engine = FormalNativeEvaluator(runtime_root, tasks, tokenizer, model_fingerprint, base_url=base_url,
+                                                model_name=model_name, context_tokens=context_tokens, **formal_environment)
         self.model_name = model_name
         self.model_fingerprint = model_fingerprint
         identity = dict(adapter=file_hash(__file__), witness=file_hash(witness.__file__), engine=self.engine.fingerprint)
         if protocol != PROTOCOL:
             identity['protocol'] = protocol
-        if protocol in MEMORY_PROTOCOLS:
+        if self.environment != 'alfworld':
+            identity['environment'] = self.environment
+        elif protocol in MEMORY_PROTOCOLS:
             identity['alfworld_goal_contract'] = GOAL_CONTRACT
         self.fingerprint = digest(identity)
         self.job = None
@@ -176,8 +218,8 @@ class Native:
         self.job = str(Path(path).resolve())
 
     def _bank(self, program, memories, family):
-        context = dict(environment='alfworld', memory_scope='family', family=family)
-        if getattr(self, 'protocol', PROTOCOL) in MEMORY_PROTOCOLS:
+        context = dict(environment=self.environment, memory_scope='family', family=family)
+        if self.environment == 'alfworld' and getattr(self, 'protocol', PROTOCOL) in MEMORY_PROTOCOLS:
             context['alfworld_goal_contract'] = GOAL_CONTRACT
         variable_storage = getattr(self, 'protocol', PROTOCOL) in STORAGE_EVOLUTION_PROTOCOLS
         if family not in memories:
@@ -205,7 +247,7 @@ class Native:
         if (ep['phase'] != 'learning' or row['phase'] != 'learning' or ep['error']
                 or ep['task_id'] != row['task_id'] or ep['family'] != row['family']
                 or ep['native_reward_verified'] is not True or ep['score'] != row['score']
-                or ep['environment'] != 'alfworld' or ep['memory_hook']['committed'] is not True):
+                or ep['environment'] != self.environment or ep['memory_hook']['committed'] is not True):
             raise ValueError('Ledger must reference verified learning episodes of this dataset')
         return ep
 
@@ -216,7 +258,7 @@ class Native:
         return [dict(row, program_hash=self._learning_episode(row)['program_hash']) for row in ledger]
 
     def prepare(self, mechanism, starting_mechanism, initial_memory, ledger, *,
-                metrics_dir=None, resume_after=()):
+                metrics_dir=None, resume_after=(), replay_workers=1):
         """Clone exact source or replay the same family-specific formal learning prefix."""
         old_program, program = Program(starting_mechanism), Program(mechanism)
         chains, seen = {}, set()
@@ -272,40 +314,46 @@ class Native:
             read_seconds += progress['read_verify_seconds']
             replay_seconds = progress['replay_seconds']
             resumed_from = completed
+        from .family_replay import replay_rows
         try:
-            for row in ledger[completed:]:
-                reading = time.monotonic()
-                ep = self._learning_episode(row)
-                read_seconds += time.monotonic() - reading
-                family = ep['family']
-                if family not in banks:
-                    banks[family] = self._bank(program, {}, family)
-                bank = banks[family]
-                replaying = time.monotonic()
-                try:
-                    replay_episode(bank, ep)
-                except (WorkerStartupError, AlfworldGoalError):
-                    raise
-                except Rejected as exc:
-                    from .workflow import ContractError
-                    if metrics_dir is not None and hasattr(exc, 'budget_violation'):
-                        _write(Path(metrics_dir) / 'replay-rejection.json',
-                               dict(exc.budget_violation, source=program.hash, family=family,
-                                    episode_hash=row['episode_hash'], task_id=row['task_id']))
-                    error = ContractError(str(exc))
-                    from .panel import STORAGE_EVOLUTION_PROTOCOLS
-                    if getattr(self, "protocol", None) in STORAGE_EVOLUTION_PROTOCOLS and hasattr(exc, "budget_violation"):
-                        error.budget_violation = dict(exc.budget_violation, family=family)
-                    raise error from exc
-                finally:
-                    replay_seconds += time.monotonic() - replaying
-                bank.source_log_hash = _prefix(bank.source_log_hash, row['episode_hash'])
-                completed += 1
-                if checkpoint is not None and completed in resume_after:
-                    progress = dict(completed=completed, read_verify_seconds=read_seconds,
-                                    replay_seconds=replay_seconds, costs={f: b.stats for f, b in banks.items()},
-                                    banks={f: b.export_snapshot() for f, b in banks.items()})
-                    _write(checkpoint, dict(binding=binding, progress=progress, progress_hash=digest(progress)))
+            with replay_rows(native=self, program=program, ledger=ledger, start=completed, banks=banks,
+                             boundaries=resume_after, metrics_dir=metrics_dir, workers=replay_workers,
+                             replay=replay_episode) as results:
+                for result in results:
+                    row, family, bank = result.row, result.family, result.bank
+                    read_seconds += result.read_seconds
+                    replay_seconds += result.replay_seconds
+                    if bank is not None:
+                        banks[family] = bank
+                    if result.error is not None:
+                        exc = result.error
+                        if (not result.replay_attempted or not isinstance(exc, Rejected)
+                                or isinstance(exc, (WorkerStartupError, AlfworldGoalError))):
+                            raise exc
+                        from .workflow import ContractError
+                        error = ContractError(str(exc))
+                        if hasattr(exc, 'budget_violation'):
+                            if metrics_dir is not None:
+                                _write(Path(metrics_dir) / 'replay-rejection.json',
+                                       dict(exc.budget_violation, source=program.hash, family=family,
+                                            episode_hash=row['episode_hash'], task_id=row['task_id']))
+                            if getattr(self, "protocol", None) in STORAGE_EVOLUTION_PROTOCOLS:
+                                error.budget_violation = dict(exc.budget_violation, family=family)
+                        if (getattr(self, 'implementation_version', None) == 'evomemory-v6.2'
+                                and hasattr(exc, 'public_event_violation')):
+                            error.public_event_violation = dict(exc.public_event_violation, family=family)
+                            if metrics_dir is not None:
+                                _write(Path(metrics_dir) / 'replay-rejection.json',
+                                       dict(error.public_event_violation, source=program.hash, family=family,
+                                            episode_hash=row['episode_hash'], task_id=row['task_id']))
+                        raise error from exc
+                    bank.source_log_hash = _prefix(bank.source_log_hash, row['episode_hash'])
+                    completed += 1
+                    if checkpoint is not None and completed in resume_after:
+                        progress = dict(completed=completed, read_verify_seconds=read_seconds,
+                                        replay_seconds=replay_seconds, costs={f: b.stats for f, b in banks.items()},
+                                        banks={f: b.export_snapshot() for f, b in banks.items()})
+                        _write(checkpoint, dict(binding=binding, progress=progress, progress_hash=digest(progress)))
             prepared = {k: b.export_snapshot() for k, b in banks.items()}
         finally:
             if metrics_dir is not None:
@@ -321,8 +369,9 @@ class Native:
         return prepared
 
     def learn(self, mechanism, memory, task, seed):
-        if Path(task['archive_member']).parts[1] != 'train':
-            raise ValueError('Formal ALFWorld learning can only consume the training split')
+        split = Path(task['archive_member']).parts[1] if self.environment == 'alfworld' else task['split']
+        if task.get('environment', 'alfworld') != self.environment or split != 'train':
+            raise ValueError('Formal learning can only consume the active dataset training split')
         updated, row = self._episode(Program(mechanism), memory, task, seed, 'learning', None, 0)
         return updated, row
 
@@ -348,6 +397,8 @@ class Native:
         binding = dict(version=2, evaluator=self.fingerprint, source=program.hash,
                        initial=before['snapshot_hash'], task=digest(task), seed=seed,
                        scope=label, panel=panel, index=index, job=self.job)
+        if self.environment != 'alfworld':
+            binding['environment'] = self.environment
         directory = self.root / 'episodes' / digest(binding)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (directory/'lock').open('a') as lock:
@@ -369,7 +420,7 @@ class Native:
                         or file_hash(raw/'canonical_episodes.jsonl') != result['canonical_hash']
                         or file_hash(raw/'actor.jsonl') != result['actor_hash']):
                     raise ValueError('Native receipt contents changed')
-                if label == 'learning' and complete != blocked:
+                if label == 'learning' and result['row']['status'] == 'completed':
                     self._learning_episode(result['row'])
             else:
                 result = self._execute(directory, program, bank, before, task, seed, label)
@@ -422,21 +473,26 @@ class Native:
                            or r.get('original_message_hash') != digest(r['messages']) for r in actors)):
                 raise RuntimeError('Native Actor receipts differ from registered task, request or model')
             failure = bool(ep.get('error'))
-            learning_failure = failure and label == 'learning' and self.protocol in NATIVE_PAIRED_PROTOCOLS
+            budget_failure = failure and verified_budget_failure(ep, actors, program.hash)
+            learning_failure = failure and not budget_failure and label == 'learning' and self.protocol in NATIVE_PAIRED_PROTOCOLS
             if failure:
-                if (label != 'panel' and not learning_failure) or not candidate_hook_failure(ep, program.hash):
+                if not budget_failure and ((label != 'panel' and not learning_failure)
+                                           or not candidate_hook_failure(ep, program.hash)):
                     raise RuntimeError('Native task incomplete: ' + str(ep['error']))
                 if bank.fingerprint != before['memory_hash'] or ep['generated_memory_write_calls']:
                     raise RuntimeError('Failed candidate changed its private bank')
                 if (learning_failure or self.protocol in MIXED_PROTOCOLS) and not (
                         ep['task_id'] == task['id'] and ep['phase'] == label and ep['family'] == task['family']
-                        and ep['environment'] == 'alfworld' and ep['seed'] == seed and ep['environment_seed'] == task['seed']
-                        and ep['executor'] == 'ALMA.Agent_Workflow.run_single_task' and ep['synthetic'] is False
+                        and ep['environment'] == self.environment and ep['seed'] == seed and ep['environment_seed'] == task['seed']
+                        and ep['executor'] == native_executor(self.environment) and ep['synthetic'] is False
                         and ep['native_reward_verified'] is False and ep['score'] is None and not ep['memory_hook']['committed']
                         and ep['memory_hash_before'] == ep['memory_hash_after'] == before['memory_hash']):
                     raise RuntimeError('Incomplete binding for a deployed learning Hook failure')
+            elif self.environment == 'alfworld':
+                _verify_completed(ep, task, label, seed, logical_actor_rows(actors), before, bank)
             else:
-                _verify_completed(ep, task, label, seed, actors, before, bank)
+                from benchmarks.formal_native import verify_completed
+                verify_completed(ep, task, label, seed, actors, before, bank)
         except Exception as exc:
             write(dest/'infrastructure.json', dict(kind=type(exc).__name__, detail=str(exc)))
             raise
@@ -445,10 +501,12 @@ class Native:
             bank.source_log_hash = _prefix(bank.source_log_hash, ep_hash)
         snapshot = bank.export_snapshot()
         evidence, cost = _evidence(ep, before, snapshot, actors, episode_hash=ep_hash)
-        row = dict(task_id=task['id'], family=task['family'], phase=label, environment='alfworld',
+        row = dict(task_id=task['id'], family=task['family'], phase=label, environment=self.environment,
                    episode_hash=ep_hash, native_score=ep['score'], score=0 if failure else int(ep['score']),
                    status='method_eval_failure' if failure else 'completed', error=ep.get('error'),
                    evidence=evidence, cost=cost)
+        if not failure and self.environment != 'alfworld':
+            row['metrics'] = ep['metrics']
         if learning_failure:
             row.update(status='deployed_learning_hook_failure', score=None)
         if failure:

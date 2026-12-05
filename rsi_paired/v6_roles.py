@@ -3,11 +3,15 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
 
+from phase1_codegen.protocol import FEEDBACK_CONTRACT_ID, PRIVATE_TERMINAL_SCORE_ENVIRONMENTS, public_feedback_contract
+
 from . import v5_inquiry, v5_role_facts, v5_roles, v5_self_role, v6_experience
 from .coevolution_roles import _learning_counts, _slot, validate_reviewer
 from .coevolution_workflow import ARM_COMPONENTS, policy_versions
+from .panel import MIXED_FAMILIES
 from .reviewer_evidence import _claim_witnesses, load_diagnosis_view
 from .roles import _visible_row, storage_repair_feedback
+from .terminal_write import parent_terminal_evidence, unreachable_terminal_write
 from .v5_groups import proposal_group, source_groups
 from .v5_preparation import prepare_unique
 from .v51_resource_repair import repair_storage_candidates
@@ -25,7 +29,7 @@ def _concurrent(function, items, workers):
     return list(map(function, items))
 
 
-def _score_panel(mechanisms, parent=None):
+def _score_panel(mechanisms, parent=None, *, families=MIXED_FAMILIES):
     """Keep every measured family denominator and one actual native sample per mechanism."""
     tasks = None
     observations, counts, statuses, paired = {}, {}, {}, {}
@@ -36,7 +40,7 @@ def _score_panel(mechanisms, parent=None):
             tasks = order
         elif order != tasks:
             raise ValueError('Round feedback contains unpaired native task orders')
-        counts[key] = _learning_counts([r for r in rows if r['score'] is not None])
+        counts[key] = _learning_counts([r for r in rows if r['score'] is not None], families=families)
         statuses[key], paired[key] = {}, {}
         samples = []
         for index, row in enumerate(rows):
@@ -66,17 +70,56 @@ def _score_panel(mechanisms, parent=None):
                 statuses=statuses, paired_vs_parent=paired if control is not None else {}, observations=observations)
 
 
-def _feedback_view(feedback):
+def _feedback_view(feedback, *, families=MIXED_FAMILIES, bank_observations=False):
     """The full per-task stream remains in feedback.json, bound by its digest."""
     names = {key: '/'.join(reg['labels']) for key, reg in feedback['mechanisms'].items()}
     if len(set(names.values())) != len(names):
         raise ValueError('Feedback assigns the same slot labels to different mechanisms')
     parent = names[feedback['shortlist']['parent']]
-    return dict(feedback_hash=digest(feedback), mechanisms={name: feedback['mechanisms'][key] for key, name in names.items()},
-                screen=_score_panel({names[k]: rows for k, rows in feedback['screen'].items()}, parent),
-                confirm=_score_panel({names[k]: rows for k, rows in feedback['confirm'].items()}, parent),
+    view = dict(feedback_hash=digest(feedback), mechanisms={name: feedback['mechanisms'][key] for key, name in names.items()},
+                screen=_score_panel({names[k]: rows for k, rows in feedback['screen'].items()}, parent, families=families),
+                confirm=_score_panel({names[k]: rows for k, rows in feedback['confirm'].items()}, parent, families=families),
                 shortlist=feedback['shortlist'], decision=feedback['decision'],
                 retained_branch=feedback['retained_branch'])
+    if bank_observations:
+        for phase in ('screen', 'confirm'):
+            view[phase]['observed_banks'] = v6_experience.bank_observations({
+                names[key]: rows for key, rows in feedback[phase].items()})
+    if 'candidate_behavior' in feedback:
+        view['candidate_behavior'] = {names[k]: v for k, v in feedback['candidate_behavior'].items()}
+    return view
+
+
+def _panel_facts(view):
+    panels, comparisons = {}, {}
+    for phase in ('screen', 'confirm'):
+        measured = view[phase]
+        for name, scores in measured['family_scores'].items():
+            panels[f'{phase}.{name}'] = scores
+            if name == 'parent' or 'parent' not in measured['family_scores']:
+                continue
+            base = measured['family_scores']['parent']
+            strata = measured['paired_vs_parent'].get(name, {})
+            parts = []
+            for family, row in scores.items():
+                if family not in strata:
+                    continue
+                old = base[family]
+                paired = strata[family]
+                if row['tasks'] != old['tasks'] or sum(paired.values()) != old['tasks']:
+                    continue
+                parts.append(dict(family=family, tasks=old['tasks'], parent_successes=old['successes'],
+                                  successes=row['successes'], wins=paired['wins'], losses=paired['losses']))
+                comparisons[f'{phase}.{name}.{family}'] = parts[-1]
+            if len(parts) > 1 and sum(p['tasks'] for p in parts) == measured['task_count']:
+                comparisons[f'{phase}.{name}.overall'] = dict(family='all', **{
+                    k: sum(p[k] for p in parts) for k in ('tasks', 'parent_successes', 'successes', 'wins', 'losses')})
+    return panels, comparisons
+
+
+def _provenance(view):
+    return dict(feedback_hash=view['feedback_hash'], mechanisms=view['mechanisms'],
+                panels={p: view[p]['ordered_tasks_hash'] for p in ('screen', 'confirm')})
 
 
 def _diagnostic_samples(rows, program_hash):
@@ -93,12 +136,16 @@ def _diagnostic_samples(rows, program_hash):
     return [value[1] for key, value in sorted(strata.items())]
 
 
-def _proposal_receipts(rows):
+def _proposal_receipts(rows, packet):
     receipts = {}
     for name, row in rows.items():
         item = {k: row[k] for k in ('hypothesis', 'valid', 'source_hash', 'syntax_repairs', 'duplicate', 'error')}
         if row.get('resource_repair'):
             item['resource_repair'] = storage_repair_feedback(row['resource_repair'])
+        if row['valid']:
+            line = unreachable_terminal_write(row['source'], packet)
+            if line is not None:
+                item['terminal_score_guard_line_leaving_state_unchanged'] = line
         receipts[name] = item
     return receipts
 
@@ -126,6 +173,13 @@ class V6Roles:
             native = getattr(api.native, 'v6', None) or V6Native(api.native, api.native.learning_archive)
         self.api = api
         self.native = native
+        self.typed = getattr(api, 'implementation_version', '') == 'evomemory-v6.2'
+        self.families = getattr(api, "registered_families", MIXED_FAMILIES)
+
+    def _feedback_view(self, feedback):
+        environment = getattr(self.api.native, 'environment', 'alfworld')
+        observe = self.typed and environment in PRIVATE_TERMINAL_SCORE_ENVIRONMENTS
+        return _feedback_view(feedback, families=self.families, bank_observations=observe)
 
     def _diagnosis(self, journal, prefix, opening, reviewer, public):
         policy_hash = digest(reviewer)
@@ -168,21 +222,53 @@ class V6Roles:
         public['deployed.history'] = recent_history
         # Include all published outcomes. Reward/rollback information remains visible
         # when a different deployed source produced the earlier trajectories.
-        public['deployed.outcomes'] = _score_panel({'published': verified})
+        public['deployed.outcomes'] = _score_panel({'published': verified}, families=self.families)
         inquiry = v5_inquiry.learning_cases(verified[-self.api.inquiry_round_size:], mother_memory)
         experiences = v6_experience.select(evidence.get('experience_rounds', []), history, mother_source,
                                            public['deployed.outcomes']['family_scores']['published'], self.api.tokens)
         inquiry.update(experiences)
+        if self.typed:
+            environment = getattr(self.api.native, 'environment', 'alfworld')
+            inquiry[FEEDBACK_CONTRACT_ID] = public_feedback_contract(environment)
+            parent_write = parent_terminal_evidence(mother_source, mother_memory, inquiry)
+            if parent_write is not None:
+                inquiry['parent.terminal_write'] = parent_write
         public.update(inquiry)
         inquiry['deployed.outcomes'] = public['deployed.outcomes']
         if evidence.get('feedback') is not None:
-            inquiry['previous.round_feedback'] = _feedback_view(evidence['feedback'])
+            inquiry['previous.round_feedback'] = self._feedback_view(evidence['feedback'])
             public['previous.round_feedback'] = inquiry['previous.round_feedback']
+        if self.typed:
+            # Every publication comes from one selected branch, including bootstrap.
+            last = verified[-1].get('publication') if verified else None
+            latest = [r for r in verified if r.get('publication') == last]
+            learning = _learning_counts([r for r in latest if r['score'] is not None], families=self.families)
+            panels = dict(learning=learning, published=public['deployed.outcomes']['family_scores']['published'])
+            source = public['parent.memory']['program_hash']
+            provenance = dict(learning_publication=last, mother_source=source, mother_memory=digest(mother_memory),
+                              learning_tasks_hash=digest([r['task_id'] for r in latest]), learning_tasks=len(latest),
+                              published_tasks=len(verified), ledger_hash=digest(ledger))
+            pairs = {}
+            if 'previous.round_feedback' in inquiry:
+                view = inquiry['previous.round_feedback']
+                previous_panels, pairs = _panel_facts(view)
+                panels.update(previous_panels)
+                provenance['previous'] = _provenance(view)
+            cases = {key: row for key, row in inquiry.items() if v5_role_facts._inquiry_case(key)}
+            facts = v5_role_facts.scoped_facts('round_open', mother_hash, panels, samples,
+                            comparisons=pairs, provenance=provenance, inquiry_cases=cases.values())
+            public = v5_role_facts.bind_cases(public, facts, cases)
+            public['diagnostic_sampling'] = ('learning counts every scored task of the latest published batch. '
+                'published counts the cumulative ledger. learning.<family> contains sampled examples only. '
+                'Missing measurements are unavailable. comparisons are host-calculated on matched tasks.')
         opening = dict(mother_hash=mother_hash, evidence_hash=digest(evidence), common_observation_hash=digest(public),
                        learning_cutoff=len(ledger), seed=seed)
         journal.seal('proposal_mother', opening)
         counts = public['deployed.outcomes']['family_scores']['published']
-        facts = v5_role_facts.build_facts('round_open', opening, {'learning': counts}, verified)
+        if self.typed:
+            counts = learning
+        else:
+            facts = v5_role_facts.build_facts('round_open', opening, {'learning': counts}, verified)
         common = dict(phase='primary', parent_snapshot_hash=mother_hash, family_storage=v5_roles.family_storage_evidence(mother_memory),
                       history=recent_history, inquiry=inquiry, development_evidence=facts,
                       **{'mixed.family_outcomes': {'learning': counts}})
@@ -247,7 +333,7 @@ class V6Roles:
         groups = {}
         for label, slots in raw.items():
             results = {name: records[name] for name in slots}
-            branches[label]['slots'] = _proposal_receipts(results)
+            branches[label]['slots'] = _proposal_receipts(results, common)
             groups[label] = {name: dict(row, prepared_memory=prepared[digest(row['source'])] if row['valid'] else None)
                              for name, row in results.items()}
         previous_groups = (evidence.get('feedback') or {}).get('proposal_groups', {})
@@ -264,13 +350,18 @@ class V6Roles:
         reasons = v5_roles.duplicate_reasons(groups, opened['previous_groups'])
         facts = None
         if reasons:
-            view = _feedback_view(feedback)
+            view = self._feedback_view(feedback)
             observations = {'proposal_groups': groups, 'pre.diagnosis': retained['diagnosis'],
                             'screen': view['screen'], 'confirm': view['confirm']}
             pre = _read(journal.root / 'proposal_packets' / (PREFIXES[feedback['retained_branch']] + '.json'))
+            if self.typed:
+                observations['candidate_behavior'] = view.get('candidate_behavior', {})
             facts = dict(phase='round_end', reasons=reasons, required_group_citation='proposal_groups',
                          evidence_ids=list(observations), observations=observations,
                          development_evidence=pre['development_evidence'])
+            if FEEDBACK_CONTRACT_ID in pre.get('inquiry', {}):
+                # The environment contract cannot supply the independent round observation.
+                facts[FEEDBACK_CONTRACT_ID] = pre['inquiry'][FEEDBACK_CONTRACT_ID]
         return collect_round_reflections(journal, ARM_COMPONENTS[arm], retained_roles, facts, reasons)
 
     def revise_roles(self, journal, *, arm, retained_roles, feedback, seed):
@@ -285,17 +376,27 @@ class V6Roles:
         if retained['policies'] != policy_versions(retained_roles):
             raise ValueError('Self-revision requires the actual surviving role bundle')
         self.api.seed = seed
-        view = _feedback_view(feedback)
+        view = self._feedback_view(feedback)
         receipts = {label: {k: row[k] for k in ('group', 'slots', 'policies', 'diagnosis')}
                     for label, row in opened['branches'].items()}
         packet = dict(**view, proposal_groups=receipts,
                       evidence_ids=['screen', 'confirm', 'decision', 'shortlist', 'proposal_groups', 'retained_branch'])
         counts = {phase + '.' + key: values for phase in ('screen', 'confirm')
                   for key, values in view[phase]['family_scores'].items()}
-        packet['development_evidence'] = v5_role_facts.build_facts('round_end', digest(feedback), counts, [])
+        if self.typed:
+            counts, pairs = _panel_facts(view)
+            packet['development_evidence'] = v5_role_facts.scoped_facts('round_end', digest(feedback), counts, [],
+                comparisons=pairs, provenance=_provenance(view))
+            if 'candidate_behavior' in view:
+                packet['evidence_ids'].append('candidate_behavior')
+        else:
+            packet['development_evidence'] = v5_role_facts.build_facts('round_end', digest(feedback), counts, [])
         pre = _read(journal.root / 'proposal_packets' / (PREFIXES[feedback['retained_branch']] + '.json'))
         packet['diagnosis'] = pre['diagnosis']
         packet['evidence_ids'].append('pre.diagnosis')
+        if FEEDBACK_CONTRACT_ID in pre.get('inquiry', {}):
+            packet[FEEDBACK_CONTRACT_ID] = pre['inquiry'][FEEDBACK_CONTRACT_ID]
+            packet['evidence_ids'].append(FEEDBACK_CONTRACT_ID)
         journal.seal('role_feedback', packet)
         updated = deepcopy(retained_roles)
 

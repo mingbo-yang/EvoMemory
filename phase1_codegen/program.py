@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import select
 import signal
@@ -36,6 +37,29 @@ class WorkerStartupError(Rejected):
     def __init__(self, message, *, details=None):
         super().__init__(message)
         self.details = details or {}
+
+
+def nullable_terminal_violation(exc, event):
+    """Recognize numeric use of None on a public nullable terminal event.
+
+    The worker supplies the exception type. Never use arbitrary candidate text,
+    hidden judgments, service errors or signal exits as a repair signal.
+    """
+    experience = event.get('experience')
+    if (event.get('type') != 'task_end' or not isinstance(experience, dict)
+            or 'score' not in experience or experience['score'] is not None):
+        return None
+    message = getattr(exc, 'worker_type_error', None)
+    if not isinstance(message, str) or 'NoneType' not in message:
+        return None
+    comparison = re.fullmatch(
+        r"'(<=|>=|<|>)' not supported between instances of '(NoneType|int|float)' and '(NoneType|int|float)'",
+        message)
+    conversion = re.fullmatch(r"(float|int)\(\) argument must be .*?, not 'NoneType'", message)
+    if not (comparison or conversion):
+        return None
+    return dict(counter='public_event_type', field='experience.score', public_type='null',
+                operation=(comparison or conversion).group(1))
 
 
 def _wait_worker_cpu(process, timeout, *, replay):
@@ -131,8 +155,16 @@ def _invoke_worker(request, timeout):
             resource_exit=dict(resource='RLIMIT_CPU', signal='SIGXCPU', stage='post_ready',
                                limit_seconds=WORKER_CPU_LIMIT_SECONDS, worker_cpu_seconds=worker_cpu))
     if process.returncode != 0:
-        raise Rejected('isolated worker rejected (%s): %s %s' % (
+        exc = Rejected('isolated worker rejected (%s): %s %s' % (
             process.returncode, raw[:500].decode(errors='replace'), error.decode(errors='replace')))
+        if process.returncode == 2 and len(raw) <= 500:
+            try:
+                diagnostic = json.loads(raw)
+            except (ValueError, UnicodeError):
+                diagnostic = None
+            if isinstance(diagnostic, dict) and diagnostic.get('error') == 'TypeError':
+                exc.worker_type_error = diagnostic.get('message')
+        raise exc
     if len(raw) > OUTPUT_BYTES:
         raise Rejected('worker output byte budget exceeded')
     try:

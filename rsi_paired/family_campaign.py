@@ -63,7 +63,7 @@ def _final_comparison(rows, tasks):
     groups, cumulative = {}, {arm: [] for arm in ARMS}
     families = {}
     for task, a, b in zip(tasks, rows[0]['episodes'], rows[1]['episodes'], strict=True):
-        group = groups.setdefault(task['group_id'], dict(tasks=0, initial_successes=0, final_successes=0))
+        group = groups.setdefault(task.get('group_id', task['id']), dict(tasks=0, initial_successes=0, final_successes=0))
         group['tasks'] += 1
         for arm, row in zip(ARMS, (a, b)):
             previous = cumulative[arm][-1] if cumulative[arm] else 0
@@ -87,6 +87,13 @@ def _final_comparison(rows, tasks):
         summary = by_arm[arm]
         summary['success_rate'] = summary['scored_successes'] / summary['tasks']
         summary['recorded_environment_steps'] = sum(e['recorded_steps'] for e in result['episodes'])
+        metric_names = {name for episode in result['episodes'] for name in episode.get('metrics', {})
+                        if name in ('reward', 'f1')}
+        if metric_names:
+            summary['mean_metrics'] = {
+                name: sum(episode.get('metrics', {}).get(name, 0) for episode in result['episodes']) / summary['tasks']
+                for name in sorted(metric_names)
+            }
     return dict(arms=by_arm, paired_native={k: differences[k] for k in ('wins', 'ties', 'losses', 'without_native_pair')},
                 success_count_difference=by_arm['final']['scored_successes'] - by_arm['initial']['scored_successes'],
                 cumulative_successes=cumulative, game_groups=len(groups), results_by_game_group=groups,

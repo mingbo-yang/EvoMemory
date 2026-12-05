@@ -1,6 +1,8 @@
-# EvoMemory v6
+# EvoMemory v6.2
 
 v6 在同一母体上初筛候选，再在独立题流上确认记忆和角色是否替换。部署分支的轨迹与终态直接成为下一轮的学习起点。正式规格为启动 60 题、每轮初筛 60 题及确认 90 题。运行入口为 `v6-arm` 和 `v6-frozen`。[v6 修改计划与验收](docs/v6-plan.md)
+
+v6.2 的正式 HotpotQA 题表用 `python -m rsi_paired.v6_environment_panel` 登记。在 `--development`、`--frozen` 和 `--out` 之外传入 `--hotpot-review-train` 和已做过的 `--review-exclude` 小测登记，可为相同十轮单独留出四批各 24 道复核题。题表中的 `implementation_version` 启用绑定证据的角色请求、候选行为回执和独立复核。角色语法使用 XGrammar 0.2.9，可用 `EVOMEMORY_XGRAMMAR_PYTHON` 指向含该版本的解释器。各模型的每轮 `runtime.json` 都会记录可比对的 `source_tree_sha256`。[v6.2 设计与复核规则](docs/v6.2-repair-plan-zh.md)
 
 ## 既有协议
 

@@ -7,6 +7,7 @@ of whether the tokenizer returns a mapping, list, or CPU tensor/array.
 from collections.abc import Mapping, Sequence
 import inspect
 from numbers import Integral
+from pathlib import Path
 
 from evomem.common import MODEL
 from evomem.services import Tokenizer as HistoricalTokenizer
@@ -49,12 +50,14 @@ class Tokenizer(HistoricalTokenizer):
     def __init__(self, path=MODEL, *, model_name=None):
         super().__init__(path)
         self.model_name = model_name
+        if model_name in ('gemma4-31b', 'gemma-4-31b-it') and not self.impl.chat_template:
+            self.impl.chat_template = (Path(path) / 'chat_template.jinja').read_text(encoding='utf-8')
 
     def chat_count(self, messages):
         if (isinstance(messages, (str, bytes)) or not isinstance(messages, Sequence)
                 or not messages or any(not isinstance(message, Mapping) for message in messages)):
             raise ValueError('chat_count requires one nonempty conversation, not a batch')
-        if self.model_name == 'gemma4-31b':
+        if self.model_name in ('gemma4-31b', 'gemma-4-31b-it'):
             # The registered vLLM Gemma template is rendered in OpenAI content-part format.
             messages = [dict(message, content=[{'type': 'text', 'text': message['content']}])
                         if isinstance(message.get('content'), str) else message for message in messages]

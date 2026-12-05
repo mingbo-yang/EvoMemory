@@ -320,3 +320,140 @@ def test_paired_plans_and_role_decisions_each_fill_two_workers(tmp_path):
     assert list(revision['decisions']) == ['reviewer', 'evolver']
     assert all(not row['should_update'] for row in revision['decisions'].values())
     assert revision['pending'] is None
+
+
+@pytest.mark.parametrize('families', [('hotpotqa',), ('webshop',), ('call_based', 'stdio')])
+def test_interactive_registered_families_reach_diagnosis_and_round_feedback(tmp_path, families):
+    def handle(role, request):
+        body = json.loads(request['messages'][-1]['content'])
+        if role == 'rsi_diagnose':
+            scores = body['evidence']['mixed.family_outcomes']['learning']
+            assert set(scores) == set(families)
+            return diagnose(body)
+        assert role == 'rsi_plan_group'
+        return plan(None)
+
+    adapter, journal, _, _ = fixture(tmp_path, handle)
+    adapter.api.registered_families = families
+    adapter = V6Roles(adapter.api, adapter.native)
+    bundle = dict(reviewer=INITIAL_REVIEWER, evolver=INITIAL_STRATEGY)
+    history = [dict(row(i, family=family, score=i % 2), program_hash=Program(BASELINE_SOURCE).hash)
+               for i, family in enumerate(families)]
+    previous = feedback()
+    previous['confirm']['m'] = history
+    result = adapter.generate_groups(journal, roles_by_branch={'old': bundle}, mother_source=BASELINE_SOURCE,
+                                     mother_memory={}, evidence=dict(history=[], feedback=previous),
+                                     seed=13, ledger=history)
+    assert result == {'old': {}}
+    packet = _read(journal.root / 'proposal_packets/O.json')
+    scores = packet['inquiry']['previous.round_feedback']['confirm']['family_scores']['parent']
+    assert scores == {family: dict(tasks=1, successes=i % 2) for i, family in enumerate(families)}
+
+
+@pytest.mark.parametrize(('environment', 'availability', 'score'), [
+    ('hotpotqa', 'always_null', None), ('apps', 'always_null', None),
+    ('webshop', 'optional', 0.5), ('alfworld', 'public', 1),
+])
+def test_environment_feedback_contract_matches_terminal_replay(environment, availability, score):
+    from phase1_codegen.hooks import public_terminal_experience
+    from phase1_codegen.policy import Rejected
+    from phase1_codegen.protocol import public_feedback_contract
+
+    contract = public_feedback_contract(environment)
+    assert contract['availability'] == availability
+    episode = dict(environment=environment, executor=f'baseline.environments.{environment}.Game',
+                   public_feedback=score, score=1)
+    assert public_terminal_experience(episode)['score'] == score
+    if availability == 'always_null':
+        with pytest.raises(Rejected, match='Private judge score'):
+            public_terminal_experience(dict(episode, public_feedback=1))
+    if availability == 'optional':
+        assert public_terminal_experience(dict(episode, public_feedback=None))['score'] is None
+
+
+def test_hotpot_feedback_reaches_reviewer_evolver_and_repair_wire(tmp_path):
+    from phase1_codegen.protocol import public_feedback_contract
+    from rsi_paired.workflow import ContractError
+
+    key = 'environment.feedback'
+    contract = public_feedback_contract('hotpotqa')
+    def handle(role, request):
+        body = json.loads(request['messages'][-1]['content'])
+        if role == 'rsi_diagnose':
+            assert body['evidence'][key] == contract
+            return dict(checked_facts=[], findings=[dict(evidence_ids=[key],
+                        interpretation='This public interface supplies no correctness labels.',
+                        judgment='insufficient_evidence')])
+        if role == 'rsi_plan_group':
+            shown = body['public_evidence']
+            assert key in shown['evidence_ids']
+            assert shown['observations'][key] == contract
+            result = plan(BASELINE_SOURCE)
+            result['hypotheses'][0]['experience_source'] = 'no_prior_experience'
+            return result
+        if role == 'rsi_propose':
+            assert body['public_evidence']['inquiry'][key] == contract
+            assert key in body['public_evidence']['evidence_ids'] and body['own_contract_error']
+            return {'source': BASELINE_SOURCE}
+        shown = body['public_evidence']
+        assert shown[key] == contract
+        if role.endswith('_reflect'):
+            from rsi_paired.v5_roles import validate_reflection
+            assert key not in shown['evidence_ids'] and key not in shown['observations']
+            reply = dict(strategy_action='retain', reason='Only the parent was proposed.',
+                         next_strategy='Ground candidate writes in public feedback.',
+                         evidence_ids=['proposal_groups', key])
+            with pytest.raises(ContractError):
+                validate_reflection(reply, shown)
+            return dict(reply, evidence_ids=['proposal_groups', 'confirm'])
+        assert key in shown['evidence_ids']
+        reading = list(quotes(shown['development_evidence']))[:1]
+        if role.endswith('decide'):
+            value = dict(checked_facts=reading, should_update=True, reason='Use public observations.',
+                         evidence_ids=[key], expected_effect='Ground hypotheses in public information.')
+            if role == 'rsi_reviewer_decide':
+                value['assessments'] = [dict(claim_id='c1', observation_verdict='unsettled',
+                    warranted_judgment='insufficient_evidence', warranted_rationale='Limited synthetic panel.',
+                    judgment='unresolved', rationale='Synthetic comparison.', evidence_ids=[key])]
+            return value
+        return dict(checked_facts=reading, edit={'prompt': 'Check the public terminal feedback contract.'})
+
+    adapter, journal, _, calls = fixture(tmp_path, handle)
+    adapter.typed = True
+    adapter.api.native.environment = 'hotpotqa'
+    adapter.families = adapter.api.registered_families = ('hotpotqa',)
+    adapter.api.config['inquiry_mode'] = ['evidence', 'explore']
+    roles = dict(reviewer=INITIAL_REVIEWER, evolver=INITIAL_STRATEGY)
+    adapter.generate_groups(journal, roles_by_branch={'old': roles}, mother_source=BASELINE_SOURCE,
+                            mother_memory={}, evidence=dict(history=[], feedback=None), seed=13, ledger=[])
+    packet = _read(journal.root / 'proposal_packets/O.json')
+    hypothesis = dict(change='Amend terminal storage.', expected_behavior='A changed write.', evidence_ids=[key])
+    adapter.api.propose_hypothesis(INITIAL_STRATEGY, BASELINE_SOURCE, packet, 13, BASELINE_SOURCE,
+                                   'Synthetic repair.', 0, hypothesis)
+    final = feedback()
+    final['confirm']['m'][0]['family'] = 'hotpotqa'
+    result = adapter.revise_roles(journal, arm='D', retained_roles=roles, feedback=final, seed=13)
+    assert result['pending']
+    assert {r['response_format']['json_schema']['name'] for r in calls} == {
+        'rsi_diagnose', 'rsi_plan_group', 'rsi_propose', 'rsi_decide', 'rsi_revise',
+        'rsi_evolver_reflect', 'rsi_reviewer_reflect', 'rsi_reviewer_decide', 'rsi_reviewer_revise'}
+
+
+def test_feedback_contract_alone_does_not_establish_a_reviewer_defect():
+    from phase1_codegen.protocol import public_feedback_contract
+    from rsi_paired.roles import _review_findings
+    from rsi_paired.v5_role_facts import scoped_facts
+    from rsi_paired.workflow import ContractError
+
+    key = 'environment.feedback'
+    evidence = {key: public_feedback_contract('hotpotqa'), 'parent.source': 'synthetic',
+                'development_evidence': scoped_facts('round_open', 'fixture', {}, [])}
+    finding = dict(evidence_ids=[key], interpretation='Feedback for this task is hidden.',
+                   judgment='insufficient_evidence')
+    def diagnose(**changes):
+        return _review_findings(dict(checked_facts=[], findings=[dict(finding, **changes)]), evidence)
+    assert diagnose()['findings'][0]['fact_ids'] == []
+    with pytest.raises(ContractError, match='contract alone'):
+        diagnose(judgment='supported_defect')
+    backed = diagnose(judgment='supported_defect', evidence_ids=[key, 'parent.source'])
+    assert backed['findings'][0]['evidence_ids'] == [key, 'parent.source']

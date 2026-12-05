@@ -5,10 +5,9 @@ from pathlib import Path
 from time import monotonic
 
 from phase1_codegen.alfworld_goal import AlfworldGoalError
-from phase1_codegen.hooks import HookSession
+from phase1_codegen.hooks import HookSession, public_terminal_experience
 from phase1_codegen.policy import GeneratedBudgetExceeded, Rejected
 from phase1_codegen.program import Program, WorkerStartupError
-from phase1_codegen.protocol import WRITE_FIELDS
 from .workflow import ContractError, _write, digest
 
 
@@ -27,13 +26,13 @@ def pressure_samples(ledger):
 
 def _run_sample(bank, episode, task_id):
     """Exercise archived external stimuli with a new synthetic ID; never import a native score."""
-    session = HookSession(bank, {'id': task_id, 'family': episode['family'], 'environment': 'alfworld'},
+    session = HookSession(bank, {'id': task_id, 'family': episode['family'], 'environment': episode['environment']},
                           allow_write=True)
     events = episode['memory_hook']['events']
     if (len(events) < 2 or events[0]['event']['type'] != 'task_start'
             or events[-1]['event']['type'] != 'task_end' or any(row['status'] != 'valid' for row in events)):
         raise ValueError('Pressure fixture requires a complete verified learning event stream')
-    terminal = {k: episode[k] for k in WRITE_FIELDS if k in episode}
+    terminal = public_terminal_experience(episode)
     if digest(terminal) != digest(events[-1]['event']['experience']):
         raise ValueError('Pressure fixture has inconsistent terminal evidence')
     terminal['task_id'] = task_id
@@ -57,8 +56,10 @@ def _run_sample(bank, episode, task_id):
         violation = last.get('budget_violation')
         if isinstance(exc, GeneratedBudgetExceeded) and violation:
             result = dict(status='over_budget', **violation)
+        elif hasattr(exc, 'public_event_violation'):
+            result = dict(status='public_event_type_error', **exc.public_event_violation)
         else:
-            # The new qualification gate covers only measured storage and injection limits.
+            # Only trusted evidence is eligible for a scored-free qualification repair.
             result = {'status': 'inconclusive'}
         result.update(event=kind, position=index, step=event.get('step'), error=str(exc))
         session.abort(str(exc))
@@ -82,14 +83,18 @@ def pressure_test(native, source, prepared, ledger):
     for family, rows in pressure_samples(ledger):
         bank = native._bank(program, prepared, family)
         for index, row in enumerate(rows):
-            task_id = 'rsi-alfworld/' + digest(['v5-pressure', family, row['episode_hash'], index])[:18]
+            task_id = 'rsi-' + getattr(native, 'environment', 'alfworld') + '/' + digest(['v5-pressure', family, row['episode_hash'], index])[:18]
             if task_id in known:
                 raise ValueError('Pressure task ID collision')
             known.add(task_id)
             outcome = _run_sample(bank, native._learning_episode(row), task_id)
             outcome.update(family=family, source_episode_hash=row['episode_hash'])
             report['samples'].append(outcome)
-            if outcome['status'] == 'over_budget':
+            extended_counter = outcome.get('counter') in ('public_event_type', 'model_call_prompt_characters',
+                                                          'model_call_input_tokens')
+            if extended_counter and getattr(native, 'implementation_version', None) != 'evomemory-v6.2':
+                outcome['status'] = 'inconclusive'
+            if outcome['status'] in ('over_budget', 'public_event_type_error'):
                 report['status'] = 'rejected'
                 report.setdefault('first_violation', outcome)
                 if collect_families:
@@ -131,6 +136,8 @@ def prepare_unique(adapter, journal, prepared, records, original, mother_hash, m
                                 'preflight', path, (source, bank, ledger)), isolated=True)
         if probe['status'] == 'rejected':
             violation = probe['first_violation']
+            if violation['counter'] == 'public_event_type':
+                return key, None, 'Public terminal event produced a numeric TypeError on None', 'preflight'
             reason = (f"Training pressure exceeded {violation['counter']}: "
                       f"{violation['used']} > {violation['limit']} at "
                       f"{violation['family']}/{violation['event']}/{violation['step']}")

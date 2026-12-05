@@ -3,6 +3,7 @@ import ast
 import re
 
 from phase1_codegen.policy import SAFE_CALLS, SAFE_METHODS, EXCEPTION_NAMES
+from phase1_codegen.protocol import FEEDBACK_CONTRACT_ID
 from .workflow import ContractError, digest
 from .v5_self_role import ROLE_OUTPUT_CONTRACT, apply_revision_edit, revision_edit_schema
 
@@ -15,7 +16,18 @@ FACT_GUIDE = (
     "causes are untested interpretations; a failure label by itself identifies no cause. Use the "
     "underlying displayed transitions to support or refute an interpretation."
 )
+SCOPED_VERSION = 'development-facts-v6.2'
+SCOPED_GUIDE = (
+    'Select up to three current fact ID strings in checked_facts. The host supplies their values. '
+    'family_scores count full panels, records are individual examples, comparisons are paired host '
+    'measurements. A missing measurement is unavailable. Interpret causes as hypotheses and identify '
+    'a behavior that could disprove them.'
+)
 CHECK_LIMIT = 3
+
+
+def guide(facts):
+    return SCOPED_GUIDE if facts.get('version') == SCOPED_VERSION else FACT_GUIDE
 
 
 def build_facts(phase, binding, panels, learning, *, inquiry_cases=()):
@@ -60,6 +72,25 @@ def build_facts(phase, binding, panels, learning, *, inquiry_cases=()):
     return dict(version=VERSION, phase=phase, scope=scope, family_scores=scores, records=records)
 
 
+def scoped_facts(phase, binding, panels, rows, *, comparisons=None, inquiry_cases=(), provenance=None):
+    """One signed source for decisions, uniformly presented to old and pending roles."""
+    comparisons = comparisons or {}
+    provenance = provenance or {}
+    facts = build_facts(phase, [SCOPED_VERSION, binding, provenance, comparisons], panels, rows,
+                        inquiry_cases=inquiry_cases)
+    facts.update(version=SCOPED_VERSION, provenance=provenance, comparisons={})
+    prefix = facts['scope'][:16]
+    for i, (label, pair) in enumerate(sorted(comparisons.items())):
+        parent = pair['parent_successes']
+        child = pair['successes']
+        n = pair['tasks']
+        if not (0 <= parent <= n and 0 <= child <= n and child-parent == pair['wins']-pair['losses']):
+            raise ValueError('Inconsistent host paired comparison')
+        facts['comparisons'][label] = dict(pair, id=f'{prefix}-p{i}', delta=child-parent,
+                direction='win' if child > parent else 'loss' if child < parent else 'tie')
+    return facts
+
+
 def quotes(facts):
     result = {}
     for group in facts['family_scores'].values():
@@ -67,7 +98,16 @@ def quotes(facts):
             result[row['id']] = dict(id=row['id'], family=family, value=f"{row['successes']}/{row['tasks']}")
     for row in facts['records']:
         result[row['id']] = dict(id=row['id'], family=row['family'], value='success' if row['score'] else 'failure')
+    for label, row in facts.get('comparisons', {}).items():
+        result[row['id']] = dict(id=row['id'], family=row['family'],
+             value=f"{label}: parent {row['parent_successes']}/{row['tasks']}, candidate {row['successes']}/{row['tasks']}, {row['direction']} ({row['delta']:+d})")
     return result
+
+
+def checked_measurements(items, facts):
+    check_facts(items, facts)
+    rows = quotes(facts)
+    return [rows[item if isinstance(item, str) else item['id']] for item in items]
 
 
 def check_facts(items, facts):
@@ -76,14 +116,18 @@ def check_facts(items, facts):
         raise ContractError('Return up to three scoped fact readings; cite a measurement when one is available')
     seen = set()
     for row in items:
-        key = row.get('id') if isinstance(row, dict) else None
-        if not isinstance(key, str) or key in seen or row != available.get(key):
+        key = row.get('id') if isinstance(row, dict) else row
+        is_id = facts['version'] == SCOPED_VERSION and isinstance(row, str)
+        if not isinstance(key, str) or key not in available or key in seen or (not is_id and row != available[key]):
             raise ContractError('Incorrect or stale development fact: copy the measured family, value and current ID')
         seen.add(key)
 
 
 def checks_schema(facts):
     available = quotes(facts)
+    if facts['version'] == SCOPED_VERSION:
+        item = dict(type='string', enum=sorted(available)) if available else dict(type='string')
+        return dict(type='array', minItems=int(bool(available)), maxItems=min(CHECK_LIMIT, len(available)), items=item)
     string = {'type': 'string'}
     fields = {key: dict(type='string', enum=sorted({row[key] for row in available.values()})) if available else string
               for key in ('id', 'family', 'value')}
@@ -99,16 +143,32 @@ def cited_fact_ids(cite, evidence, facts):
     """Fact readings eligible for this displayed citation, under the existing v5 gate."""
     if cite.startswith('learning.'):
         family = cite.removeprefix('learning.')
+        if facts['version'] == SCOPED_VERSION:
+            tasks = set(evidence.get(cite, {}).get('tasks', []))
+            witness_ids = [row['id'] for row in facts['records'] if row['family'] == family
+                           and row['task_id'].removeprefix('rsi-alfworld/') in tasks]
+            full = evidence.get(cite, {}).get('full_learning')
+            return witness_ids + ([full['id']] if full else [])
         return [k for k, row in quotes(facts).items() if row['family'] == family]
     if _inquiry_case(cite):
         episode = evidence.get(cite, {}).get('episode_hash')
         return [row['id'] for row in facts['records'] if row['episode_hash'] == episode]
+    if facts['version'] == SCOPED_VERSION and cite == 'previous.round_feedback':
+        return ([row['id'] for key, group in facts['family_scores'].items() if key.startswith(('screen.', 'confirm.'))
+                 for row in group.values()] + [r['id'] for r in facts['comparisons'].values()])
+    if facts['version'] == SCOPED_VERSION and cite in ('deployed.outcomes', 'mixed.family_outcomes'):
+        label = 'published' if cite == 'deployed.outcomes' else 'learning'
+        return [row['id'] for row in facts['family_scores'].get(label, {}).values()]
     return [row['id'] for row in facts['family_scores'].get(cite, {}).values()]
 
 
 def diagnosis_facts(phase, evidence, panels, rows, *, bind_inquiry):
     cases = {key: case for key, case in evidence.items() if _inquiry_case(key)} if bind_inquiry else {}
     facts = build_facts(phase, digest(evidence), panels, rows, inquiry_cases=cases.values())
+    return bind_cases(evidence, facts, cases)
+
+
+def bind_cases(evidence, facts, cases):
     annotated = dict(evidence, development_evidence=facts)
     for ref, case in cases.items():
         ids = cited_fact_ids(ref, evidence, facts)
@@ -116,6 +176,37 @@ def diagnosis_facts(phase, evidence, panels, rows, *, bind_inquiry):
             raise ValueError('A displayed inquiry case must bind exactly one verified episode reading')
         annotated[ref] = dict(case, record_fact_ids=ids)
     return annotated
+
+
+def finding_references(evidence):
+    """Bind each wire ID to a single displayed origin and its measured fact."""
+    facts = evidence['development_evidence']
+    origins = {}
+    # Prefer an exact individual inquiry when it and the learning sample describe the same record.
+    citations = sorted(evidence, key=lambda ref: (not _inquiry_case(ref), not ref.startswith('learning.'), ref))
+    for ref in citations:
+        fact_ids = cited_fact_ids(ref, evidence, facts)
+        if not fact_ids:
+            if ref != 'development_evidence':
+                origins[ref] = (ref, None)
+        else:
+            for key in fact_ids:
+                origins.setdefault(key, (ref, key))
+    for key in quotes(facts):
+        origins.setdefault(key, ('development_evidence', key))
+    return origins
+
+
+def expand_finding(finding, evidence):
+    if evidence['development_evidence']['version'] != SCOPED_VERSION:
+        return finding
+    origins = finding_references(evidence)
+    refs = finding.get('evidence_ids')
+    if (not isinstance(refs, list) or not 1 <= len(refs) <= 2
+            or any(not isinstance(key, str) or key not in origins for key in refs)):
+        raise ContractError('Finding must select one or two current scoped evidence IDs')
+    return dict(finding, evidence_ids=list(dict.fromkeys(origins[key][0] for key in refs)),
+                fact_ids=list(dict.fromkeys(origins[key][1] for key in refs if origins[key][1])))
 
 
 def check_finding(finding, evidence):
@@ -131,6 +222,9 @@ def check_finding(finding, evidence):
         if not isinstance(cite, str):
             raise ContractError('Invalid diagnostic evidence citation')
         eligible[cite] = cited_fact_ids(cite, evidence, facts)
+    if finding.get('judgment') == 'supported_defect' and set(eligible) == {FEEDBACK_CONTRACT_ID}:
+        raise ContractError('The environment feedback contract alone cannot establish a mechanism defect. '
+                            'Also cite the current source or a development observation showing the conflict.')
     relevant = {key for values in eligible.values() for key in values}
     if relevant and not relevant.intersection(ids):
         raise ContractError('Diagnostic finding needs a measured fact matching its cited family or development record',
@@ -177,9 +271,14 @@ def schema_for(role, user, schema):
         finding['interpretation'] = dict(finding.pop('observation'), minLength=1, maxLength=220)
         available = quotes(facts)
         item = dict(type='string', enum=list(available)) if available else dict(type='string')
-        finding['fact_ids'] = dict(type='array', maxItems=min(2, len(available)), items=item)
+        if facts['version'] == SCOPED_VERSION:
+            sources = finding_references(user['evidence'])
+            finding['evidence_ids'] = dict(type='array', minItems=1, maxItems=2,
+                                           items=dict(type='string', enum=list(sources)))
+        else:
+            finding['fact_ids'] = dict(type='array', maxItems=min(2, len(available)), items=item)
+            finding['evidence_ids']['maxItems'] = 3
         findings['items']['required'] = list(finding)
-        finding['evidence_ids']['maxItems'] = 3
     if role in ('reviewer_decide', 'decide'):
         bound(('reason', 'expected_effect'), 240)
         props['evidence_ids']['maxItems'] = 3
@@ -210,7 +309,8 @@ def validate_response(role, body, result, schema):
     if error:
         raise ContractError(f"Invalid {role} output at {list(error.absolute_path)} ({error.validator})")
     if role == 'diagnose':
-        check_witnesses(result['findings'], facts, body.get('episode_witnesses', {}))
+        findings = [expand_finding(row, body['evidence']) for row in result['findings']]
+        check_witnesses(findings, facts, body.get('episode_witnesses', {}))
 
 
 def revision_payload(component, result, *, current=None):
@@ -226,7 +326,7 @@ def revision_payload(component, result, *, current=None):
             raise ContractError('Return one indented Python source line per code_lines item')
         policy['code'] = '\n'.join(lines) + '\n'
     # Per-window IDs are valid citations in a revision receipt, never reusable instructions.
-    if any(re.search(r'(?<![a-f0-9])[a-f0-9]{16}-[rs]\d+\b', value)
+    if any(re.search(r'(?<![a-f0-9])[a-f0-9]{16}-[rsp]\d+\b', value)
            for value in policy.values() if isinstance(value, str)):
         raise ContractError('A reusable role strategy embeds a stage-specific development fact ID')
     return policy

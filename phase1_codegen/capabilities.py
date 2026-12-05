@@ -18,7 +18,7 @@ import time
 from evomem.common import MODEL_NAME, append, digest, file_hash, read, write
 from .local_service import validate_base_url
 from .multimodal import runtime_manifest as multimodal_runtime_manifest
-from .policy import CapabilityContractError, CapabilityInfrastructureError, Rejected, json_copy
+from .policy import CapabilityContractError, CapabilityInfrastructureError, GeneratedBudgetExceeded, Rejected, json_copy
 
 
 MODEL_ROOT = Path(os.environ.get('EVOMEMORY_CAPABILITY_MODEL_ROOT', str(Path(__file__).resolve().parents[1] / 'models'))).expanduser()
@@ -37,6 +37,13 @@ LIMITS = dict(max_calls_per_invocation=8, max_embedding_texts_per_call=8,
               max_generation_output_tokens=256, request_result_bytes=128 * 1024,
               cpu_threads=4)
 GENERATION_SYSTEM = 'You are a text model called by a memory program. Return the requested text. Do not claim that unobserved events occurred.'
+
+
+def checked_size(counter, used, limit, message):
+    if used > limit:
+        exc = GeneratedBudgetExceeded(message)
+        exc.budget_violation = dict(counter=counter, used=used, limit=limit)
+        raise exc
 
 
 def _manifest(path):
@@ -66,7 +73,7 @@ def public_usage(usage):
 class LocalModelCapabilities:
     def __init__(self, root, environment, ledger, tokenizer, model_fingerprint, base_url,
                  *, phase='unspecified'):
-        if environment not in {'alfworld', 'textworld', 'math', 'apps'}:
+        if environment not in {'alfworld', 'textworld', 'math', 'apps', 'webshop', 'hotpotqa'}:
             raise ValueError('A capability pool requires one declared dataset')
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -149,8 +156,8 @@ class LocalModelCapabilities:
         elif model_id == GENERATION_MODEL:
             if set(payload) - {'prompt', 'max_tokens'} or type(payload.get('prompt')) is not str or not payload['prompt'].strip():
                 raise Rejected('text model input requires prompt and optional max_tokens only')
-            if len(payload['prompt']) > LIMITS['max_text_characters']:
-                raise Rejected('text model character budget exceeded')
+            checked_size('model_call_prompt_characters', len(payload['prompt']), LIMITS['max_text_characters'],
+                         'text model character budget exceeded')
             maximum = payload.get('max_tokens', LIMITS['max_generation_output_tokens'])
             if type(maximum) is not int or not 1 <= maximum <= LIMITS['max_generation_output_tokens']:
                 raise Rejected('text model output budget must be 1..256 tokens')
@@ -194,8 +201,8 @@ class LocalModelCapabilities:
             self.client = httpx.Client(timeout=180, trust_env=False, follow_redirects=False)
         messages = [dict(role='system', content=GENERATION_SYSTEM), dict(role='user', content=payload['prompt'])]
         count = self.tokenizer.chat_count(messages)
-        if count > LIMITS['max_generation_input_tokens']:
-            raise Rejected('text model input exceeds fixed 2048-token budget')
+        checked_size('model_call_input_tokens', count, LIMITS['max_generation_input_tokens'],
+                     'text model input exceeds fixed 2048-token budget')
         request = dict(model=MODEL_NAME, messages=messages, temperature=0, top_p=1, seed=42,
                        max_tokens=payload['max_tokens'], chat_template_kwargs={'enable_thinking': False})
         self._inference_attempted = True
@@ -252,6 +259,7 @@ class LocalModelCapabilities:
             else:
                 value, usage, error, failure_kind = None, {}, None, None
                 self._inference_attempted = False
+                violation = None
                 try:
                     if model_id in EMBEDDING_MODELS:
                         value, usage = self._embedding(model_id, normalized)
@@ -266,6 +274,7 @@ class LocalModelCapabilities:
                     except (ValueError, TypeError) as exc:
                         raise CapabilityInfrastructureError('Malformed model result or usage: ' + str(exc)) from exc
                 except Exception as exc:
+                    violation = getattr(exc, 'budget_violation', None)
                     error = type(exc).__name__ + ': ' + str(exc)
                     failure_kind = 'request_contract' if isinstance(exc, Rejected) else 'infrastructure'
                     value, usage = None, {}
@@ -273,6 +282,8 @@ class LocalModelCapabilities:
                               environment=self.environment, request=normalized, value=value, usage=usage,
                               error=error, failure_kind=failure_kind, ok=error is None, inference_attempted=self._inference_attempted,
                               seconds=time.monotonic()-started)
+                if violation is not None:
+                    cached['budget_violation'] = violation
                 cached['record_hash'] = digest(cached)
                 if failure_kind == 'infrastructure':
                     # Preserve this physical attempt. Future authorized runs may make a new
@@ -291,6 +302,10 @@ class LocalModelCapabilities:
                            measurement_kind='local_model_inference')
             self._record_cost(receipt)
             if not cached['ok']:
+                if 'budget_violation' in cached:
+                    exc = GeneratedBudgetExceeded(cached['error'])
+                    exc.budget_violation = cached['budget_violation']
+                    raise exc
                 error_type = (CapabilityContractError if cached.get('failure_kind') == 'request_contract'
                               else CapabilityInfrastructureError)
                 raise error_type('Recorded local model call failed: ' + str(cached['error']))

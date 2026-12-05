@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 from .panel import STORAGE_EVOLUTION_PROTOCOLS, V51_REPAIR_LIMIT
+from .terminal_write import check_terminal_write
 from .workflow import ContractError, REPAIRS, SLOTS, _choose, _draft_seed, _seed, digest
 
 
@@ -227,8 +228,11 @@ class _Group:
                 result = batch.j.job("proposals/" + key, req, generate)
                 previous = result["source"]
                 try:
-                    batch.j.job("checks/" + key, [digest(previous), batch.mother_hash],
-                                lambda: batch.api.check(previous))
+                    def check():
+                        result = batch.api.check(previous)
+                        check_terminal_write(previous, hypothesis, self.packet)
+                        return result
+                    batch.j.job("checks/" + key, [digest(previous), batch.mother_hash], check)
                 except ContractError as exc:
                     error = str(exc)
                 else:

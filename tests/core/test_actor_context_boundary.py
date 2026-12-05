@@ -90,21 +90,25 @@ def official_objects(client, observed_agents):
 @unittest.skipUnless((ROOT/'external/alma/evals/workflows/agent_workflow.py').is_file(), 'Pinned ALMA checkout required; run python -m scripts.prepare_assets alma')
 class ActorContextBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def run_case(self, environment, tokens, *, official_loop=False, model='synthetic',
-                       actor_parameters=None, context_tokens=ACTOR_CONTEXT_TOKENS):
+                       actor_parameters=None, context_tokens=ACTOR_CONTEXT_TOKENS, baseline_alfworld=False, wire_responses=None):
         sent, agents = [], []
         class FakeNetwork(httpx.AsyncBaseTransport):
             def __init__(self, **kwargs): pass
             async def handle_async_request(self, request):
                 sent.append(json.loads(request.content))
+                finish, answer, used = (wire_responses[len(sent)-1] if wire_responses else ('stop', 'look', 1))
+                if finish == 'disconnect':
+                    raise httpx.ConnectError('synthetic transport failure', request=request)
                 return httpx.Response(200, request=request, json={
-                    'id':'synthetic', 'object':'chat.completion', 'created':0, 'model':'synthetic',
-                    'choices':[{'index':0,'message':{'role':'assistant','content':'look'},'finish_reason':'stop'}],
-                    'usage':{'prompt_tokens':tokens,'completion_tokens':1,'total_tokens':tokens+1}})
+                    'id':'synthetic', 'object':'chat.completion', 'created':0, 'model':model,
+                    'choices':[{'index':0,'message':{'role':'assistant','content':answer},'finish_reason':finish}],
+                    'usage':{'prompt_tokens':tokens,'completion_tokens':used,'total_tokens':tokens+used}})
             async def aclose(self): pass
         with tempfile.TemporaryDirectory() as temporary:
             owner = types.SimpleNamespace(tokenizer=FixedTokenizer(tokens),
                 actor_parameters=alma_backend.alfworld_actor_parameters(model, actor_parameters),
                 context_tokens=context_tokens,
+                baseline_alfworld=baseline_alfworld,
                 ledger=Path(temporary)/'actor.jsonl',
                 task_instructions={'treasure_hunter':'fixed instructions'},
                 llm=types.SimpleNamespace(base='http://never-network/v1',
@@ -113,8 +117,8 @@ class ActorContextBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 transport = transport_class(textworld_native,'TextWorldALMARunner','_make_client_factory',owner)
             else:
                 transport = transport_class(alma_backend,'ALMARunner','__init__',owner)
-            context = dict(task={'id':'synthetic-task','family':'treasure_hunter','seed':23}, task_goal='Find target.',
-                           phase='cpu-boundary',model_seed=17,model_errors=0,truncated=0)
+            context = dict(task={'id':'synthetic-task','family':'treasure_hunter','seed':23,'actor_seed':91}, task_goal='Find target.',
+                           phase='cpu-boundary',model_seed=17,model_errors=0,truncated=0, native_choices=['look', 'open door 1'])
             token = alma_backend.CONTEXT.set(context)
             with patch.object(httpx,'AsyncHTTPTransport',FakeNetwork):
                 client = openai.AsyncOpenAI(api_key='synthetic-only',base_url=owner.llm.base,
@@ -218,6 +222,16 @@ class ActorContextBoundaryTests(unittest.IsolatedAsyncioTestCase):
                     receipt, = result['rows']
                     self.assertEqual((receipt['context_limit'], receipt['reserved_tokens']), (limit, 4096))
 
+    async def test_baseline_reserves_1024_and_uses_the_registered_task_seed(self):
+        accepted = await self.run_case('alfworld', 31744, baseline_alfworld=True)
+        self.assertIsNone(accepted['error'])
+        request, = accepted['sent']
+        self.assertEqual((request['seed'], request['max_tokens']), (91, 512))
+        self.assertEqual(request['stop'], ['\n'])
+        rejected = await self.run_case('alfworld', 31745, baseline_alfworld=True)
+        self.assertEqual(rejected['sent'], [])
+        self.assertEqual(rejected['rows'][0]['reserved_tokens'], 1024)
+
     async def test_inkling_fast_enforces_its_512_token_budget_on_the_final_action_request(self):
         accepted = await self.run_case('alfworld', 7680, model=alma_backend.INKLING_FAST_MODEL_NAME,
                                        context_tokens=8192)
@@ -230,6 +244,45 @@ class ActorContextBoundaryTests(unittest.IsolatedAsyncioTestCase):
                                        context_tokens=8192)
         self.assertEqual(rejected['sent'], [])
         self.assertEqual(rejected['rows'][0]['reserved_tokens'], 512)
+
+    async def test_registered_inkling_recovery_uses_one_decision_and_the_remaining_budget(self):
+        from evomem.inkling_alfworld import logical_actor_rows, verified_budget_failure
+        async def attempt(second):
+            return await self.run_case('alfworld', 1024, model=alma_backend.INKLING_FAST_MODEL_NAME,
+                baseline_alfworld=True, wire_responses=[('length', '', 128), second])
+
+        accepted = await attempt(('stop', 'look', 3))
+        self.assertIsNone(accepted['error'])
+        self.assertEqual([r['max_tokens'] for r in accepted['sent']], [128, 384])
+        self.assertEqual([r['seed'] for r in accepted['sent']], [91, 91])
+        self.assertEqual([r['temperature'] for r in accepted['sent']], [0, 0])
+        self.assertEqual([r['inkling_attempt'] for r in accepted['rows']], ['first', 'recovery'])
+        self.assertEqual(logical_actor_rows(accepted['rows']), accepted['rows'][1:])
+        self.assertEqual(accepted['context']['truncated'], 0)
+
+        first, second = accepted['sent']
+        self.assertEqual(second['messages'], [*first['messages'], {'role':'assistant', 'content':''}])
+        self.assertFalse(second['include_reasoning'])
+        self.assertFalse(second['add_generation_prompt'])
+        self.assertTrue(second['continue_final_message'])
+        for reply in [('length', '', 384), ('stop', 'look around', 3), ('length', '', 383)]:
+            failed = await attempt(reply)
+            self.assertEqual(failed['context']['truncated'], 1)
+            ep = dict(task_id='synthetic-task', program_hash='synthetic-program', error='OutputTruncated',
+                      actor_output_failures=failed['context']['actor_output_failures'])
+            self.assertTrue(verified_budget_failure(ep, failed['rows'], 'synthetic-program'))
+            tampered = [*failed['rows'][:-1], dict(failed['rows'][-1], ok=False)]
+            self.assertFalse(verified_budget_failure(ep, tampered, 'synthetic-program'))
+
+    async def test_ordinary_formal_output_truncation_can_be_zero_scored_only_with_wire_evidence(self):
+        from evomem.inkling_alfworld import verified_budget_failure
+        result = await self.run_case('alfworld', 300, baseline_alfworld=True,
+                                     wire_responses=[('length', 'look', 512)])
+        self.assertEqual(result['context']['truncated'], 1)
+        ep = dict(task_id='synthetic-task', program_hash='synthetic-program', error='OutputTruncated',
+                  actor_output_failures=result['context']['actor_output_failures'])
+        self.assertTrue(verified_budget_failure(ep, result['rows'], 'synthetic-program'))
+        self.assertFalse(verified_budget_failure(ep, [dict(result['rows'][0],ok=False)], 'synthetic-program'))
 
     async def test_context_failure_does_not_commit_task_memory_or_verify_partial_score(self):
         fixture=hook_fixture.HookAdapterTests();fixture.setUp()

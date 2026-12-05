@@ -113,6 +113,8 @@ def _native_result(state, key, tasks, rows, index, arm=None):
         result["arm"] = arm
         for episode, row in zip(result["episodes"], rows, strict=True):
             episode["recorded_steps"] = row["evidence"]["steps"]
+            if "metrics" in row:
+                episode["metrics"] = row["metrics"]
     return result
 
 

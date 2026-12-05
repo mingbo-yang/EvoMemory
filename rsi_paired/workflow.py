@@ -148,6 +148,8 @@ class _Journal:
             outcome = {"ok": False, "error": str(error), "draft": error.draft}
             if hasattr(error, "budget_violation"):
                 outcome["budget_violation"] = error.budget_violation
+            if hasattr(error, 'public_event_violation'):
+                outcome['public_event_violation'] = error.public_event_violation
             if isinstance(error, RoleInputError):
                 outcome["error_kind"] = "role_input"
             if isinstance(error, ReviewOutputError):

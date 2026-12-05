@@ -35,20 +35,28 @@ def _exit_with_coordinator():
     os._exit(1)
 
 
-def _start_candidate_worker(root, cfg, tasks, phase, protocol, expected_native, learning_archive=None):
-    """Construct an independent ALMA environment inside the spawned process."""
+def _start_candidate_worker(root, cfg, tasks, phase, protocol, expected_native, learning_archive=None, formal_environment=None):
+    """Construct the registered environment inside the spawned process."""
     global _worker_native
+    if cfg.get('implementation_version') == 'evomemory-v6.2':
+        from .v6_release import source_digest
+        source_digest()
     Thread(target=_exit_with_coordinator, daemon=True).start()
     with ExitStack() as resources:
         layout = resources.enter_context(TemporaryDirectory(prefix="evomemory-candidate-"))
         tokenizer = Tokenizer(cfg["tokenizer_path"], model_name=cfg["model_name"])
-        caps = LocalModelCapabilities(root / "capabilities", "alfworld", root / "capability_costs.jsonl",
+        environment = formal_environment['environment'] if formal_environment else 'alfworld'
+        caps = LocalModelCapabilities(root / "capabilities", environment, root / "capability_costs.jsonl",
                                       tokenizer, cfg["model_fingerprint"], cfg["base_url"], phase=phase)
         resources.callback(caps.close)
         native = Native(root / "native", tasks, tokenizer, cfg["model_fingerprint"],
                         base_url=cfg["base_url"], model_name=cfg["model_name"], capabilities=caps,
                         protocol=protocol, runtime_root=layout, learning_archive=learning_archive,
-                        actor_parameters=cfg.get("actor_parameters"), context_tokens=cfg["context_tokens"])
+                        actor_parameters=cfg.get("actor_parameters"), context_tokens=cfg["context_tokens"],
+                        baseline_alfworld=cfg.get("baseline_alfworld", False),
+                        inkling_alfworld_example=cfg.get("inkling_alfworld_example"),
+                        formal_environment=formal_environment)
+        native.implementation_version = cfg.get('implementation_version')
         resources.callback(native.close)
         # The fingerprint covers the full task manifest, model and capability catalog.
         if native.fingerprint != expected_native:
@@ -170,12 +178,38 @@ def initial_state(arm=None):
     return state
 
 
+def _interactive_configuration(cfg, manifest):
+    from evomem.common import read
+
+    local = cfg.get('interactive')
+    if not isinstance(local, dict) or set(local) != {'frozen_table', 'settings', 'actor_profile'}:
+        raise ValueError('Interactive v6 requires the frozen table, local environment settings and Actor profile')
+    table = Path(local['frozen_table']).resolve()
+    if file_hash(table) != manifest['frozen_sha256']:
+        raise ValueError('Interactive frozen source differs from the registered table')
+    registration = read(table)
+    environment = manifest['environment']
+    if registration['environment'] != environment or registration['seed'] != manifest['seed']:
+        raise ValueError('Interactive environment or seed differs from the registered table')
+    if manifest['scope'] == 'formal':
+        from .v6_environment_panel import _task
+
+        expected = [_task(environment, row, registration['actor_seeds'][row['id']], True,
+                          registration.get('goal_count'))[0] for row in registration['evaluation']]
+        if expected != manifest['final']:
+            raise ValueError('Interactive formal tasks, order or Actor seeds differ from the frozen source')
+    return dict(environment=environment, registration=registration, settings=local['settings'],
+                actor_profile=local['actor_profile'])
+
+
 @contextmanager
-def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_archive=None, shared_evolution_memory=(), arm=None):
+def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_archive=None, shared_evolution_memory=(), arm=None,
+               frozen=False):
     coevolving = manifest.get("protocol") in COEVOLUTION_PROTOCOLS
     if coevolving != (arm is not None) or (coevolving and arm not in coevolution_workflow.ARM_COMPONENTS):
         raise ValueError("The registered campaign protocol and experimental arm do not match")
     is_v6 = manifest.get("protocol") == V6_PROTOCOL
+    implementation = manifest.get('implementation_version') if is_v6 else None
     if is_v6:
         from .v6_panel import validate_manifest
         validate_manifest(manifest)
@@ -183,15 +217,23 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
         from .coevolution_panel import validate_coevolution_manifest
         validate_coevolution_manifest(manifest)
     workers = cfg.get("candidate_workers", 1)
+    if frozen:
+        workers = cfg.get("frozen_workers", workers)
     if type(workers) is not int or workers < 1:
         raise ValueError("candidate_workers must be a positive integer")
     retain_parent = cfg.get("retain_parent_on_memory_tie", False)
     if type(retain_parent) is not bool or (retain_parent and manifest["protocol"] not in MEMORY_PROTOCOLS):
         raise ValueError("Retaining the parent on memory ties requires a v5 co-evolution protocol")
-    from scripts.alma_feasibility import LEGACY, META
-    if (file_hash(LEGACY / "downloads/alfworld-tw-0.4.2.zip") != manifest["games_sha256"]
-            or file_hash(META) != manifest["metadata_sha256"]):
-        raise ValueError("ALFWorld archive identity changed since panel preparation")
+    environment = manifest.get('environment', 'alfworld') if is_v6 else 'alfworld'
+    formal_environment = None
+    if environment == 'alfworld':
+        from scripts.alma_feasibility import LEGACY, META
+
+        if (file_hash(LEGACY / "downloads/alfworld-tw-0.4.2.zip") != manifest["games_sha256"]
+                or file_hash(META) != manifest["metadata_sha256"]):
+            raise ValueError("ALFWorld archive identity changed since panel preparation")
+    else:
+        formal_environment = _interactive_configuration(cfg, manifest)
     root = Path(root).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     checkpoint = verify_model()
@@ -209,6 +251,8 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
         identity["max_model_len"] = row["max_model_len"]
     model_hash = workflow.digest(checkpoint)
     cfg = dict(cfg, model_fingerprint=model_hash, seed=manifest["seed"])
+    if implementation:
+        cfg['implementation_version'] = implementation
     tokenizer = Tokenizer(cfg["tokenizer_path"], model_name=cfg["model_name"])
     dependencies = dict(model_identity=identity, checkpoint_hash=model_hash,
                         panel_hash=workflow.digest(manifest), context_tokens=cfg["context_tokens"],
@@ -255,14 +299,28 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
             dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v51_*.py"))})
         dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v5_*.py"))})
         if is_v6:
+            from . import family_replay
             from .v6_workflow import IMPLEMENTATION_VERSION
             from phase1_codegen import isolation, replay_worker
             dependencies["software"].update({m.__name__: file_hash(m.__file__) for m in (isolation, replay_worker)})
-            dependencies["implementation_version"] = IMPLEMENTATION_VERSION
+            dependencies["implementation_version"] = implementation or IMPLEMENTATION_VERSION
             dependencies["v6_scheduling"] = {"native": "family-lanes-when-spare-workers",
                                              "roles": "branch-and-component-parallel"}
+            dependencies["v6_scheduling"]["family_replay_workers"] = family_replay.configured_workers()
+            dependencies["software"]["family_replay"] = file_hash(family_replay.__file__)
+            if "frozen_workers" in cfg:
+                dependencies["v6_scheduling"]["stage_workers"] = workers
             dependencies["selection_rule"] = "screen_at_least_parent_confirm_strict_and_independent"
             dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v6_*.py"))})
+            if implementation == 'evomemory-v6.2':
+                from .role_grammar import MAX_WHITESPACE, XGRAMMAR_VERSION
+                from .v6_release import source_digest
+                dependencies["development_evidence_version"] = v5_role_facts.SCOPED_VERSION
+                dependencies["role_wire_grammar"] = dict(backend='xgrammar', version=XGRAMMAR_VERSION,
+                                                         max_external_whitespace=MAX_WHITESPACE)
+                dependencies["source_tree_sha256"] = source_digest()
+                dependencies["selection_rule"] = manifest['independent_review']['rule']
+                dependencies["software"].update({p.stem: file_hash(p) for p in sorted(package.glob("v62_*.py"))})
         if cfg.get("inquiry_mode"):
             dependencies["inquiry_mode"] = cfg["inquiry_mode"]
     if shared_evolution_memory:
@@ -271,14 +329,17 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
     import json
     with ExitStack() as resources:
         phase = 'rsi_engineering' if manifest['scope'] == 'engineering' else 'rsi_formal'
-        caps = LocalModelCapabilities(root / 'capabilities', 'alfworld', root / 'capability_costs.jsonl',
+        caps = LocalModelCapabilities(root / 'capabilities', environment, root / 'capability_costs.jsonl',
                                       tokenizer, model_hash, cfg['base_url'], phase=phase)
         resources.callback(caps.close)
         cfg["model_catalog"] = caps.describe()
         native = Native(root / 'native', tasks, tokenizer, model_hash, base_url=cfg["base_url"],
                         model_name=cfg["model_name"], capabilities=caps, learning_archive=learning_archive,
                         protocol=manifest["protocol"], actor_parameters=cfg.get("actor_parameters"),
-                        context_tokens=cfg["context_tokens"])
+                        context_tokens=cfg["context_tokens"], baseline_alfworld=cfg.get("baseline_alfworld", False),
+                        inkling_alfworld_example=cfg.get("inkling_alfworld_example"),
+                        formal_environment=formal_environment)
+        native.implementation_version = implementation
         resources.callback(native.close)
         dependencies.update(capability_fingerprint=caps.fingerprint, native_fingerprint=native.fingerprint)
         runtime = root / "runtime.json"
@@ -319,12 +380,16 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
         save_registration(runtime, registered)
         adapter_type = CoevolutionAdapter if coevolving else SmokeAdapter
         adapter = adapter_type(root, cfg, tokenizer, native, workflow.digest(registered))
+        adapter.implementation_version = implementation
+        adapter.candidate_workers = workers
         if coevolving:
             adapter.v5_enabled = manifest["protocol"] in MEMORY_PROTOCOLS
             adapter.development_facts = adapter.v5_enabled
             adapter.role_output_contract = registered.get("role_output_contract")
             adapter.retain_parent_on_memory_tie = retain_parent
             adapter.arm = arm
+            if formal_environment:
+                adapter.registered_families = tuple(manifest['families'])
             adapter.protocol = manifest["protocol"]
             adapter.inquiry_round_size = len(manifest["bootstrap"] if is_v6 else manifest["batches"][0]["learning"])
             adapter.registered_batches = tuple(workflow.digest(batch) for batch in (manifest["rounds"] if is_v6 else manifest["batches"]))
@@ -334,5 +399,6 @@ def open_stage(root, cfg, manifest, tasks, exercise_pair=False, *, learning_arch
             adapter.candidate_pool = resources.enter_context(ProcessPoolExecutor(
                 max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
                 initializer=_start_candidate_worker,
-                initargs=(root, cfg, tasks, phase, manifest["protocol"], native.fingerprint, native.learning_archive)))
+                initargs=(root, cfg, tasks, phase, manifest["protocol"], native.fingerprint, native.learning_archive,
+                          formal_environment)))
         yield adapter

@@ -242,3 +242,26 @@ def test_audit_cites_each_claim_before_choosing_independent_update(tmp_path):
                 [assessments[0], dict(assessments[1], claim_id='future_claim')]):
         with pytest.raises(ContractError):
             validate_assessments(bad, evidence)
+
+
+@pytest.mark.parametrize('model', ['gemma-4-31b-it', 'qwen3.8-27b-local', 'qwen3.5-9b-local', 'inkling-2-mini'])
+def test_registered_temperature_by_role_in_actual_requests(tmp_path, model):
+    expected = {'diagnose': 0, 'review': 0, 'reviewer_decide': 0, 'decide': 0, 'reviewer_reflect': 0,
+                'evolver_reflect': 0, 'plan_group': .7, 'propose': .7, 'revise': .7, 'reviewer_revise': .7}
+    sent = []
+
+    def transport(request):
+        sent.append(request)
+        # A service failure ends the test at the transport boundary before any role-specific decoding.
+        raise ConnectionError('synthetic transport')
+
+    api = PilotRoles(tmp_path, dict(context_tokens=32768, model_name=model, model_fingerprint='fixture',
+                                    baseline_alfworld=True), tokenizer=Tokens(), transport=transport)
+    user = {'evidence': {'record': 'synthetic'}, 'public_evidence': {'evidence_ids': ['record']}}
+    for role, temperature in expected.items():
+        with pytest.raises(ConnectionError, match='synthetic transport'):
+            api._call(role, 'Synthetic request.', user, 42)
+        assert sent[-1]['temperature'] == temperature
+        assert sent[-1]['top_p'] == 1
+        if model == 'inkling-2-mini':
+            assert sent[-1]['thinking_token_budget'] == 256

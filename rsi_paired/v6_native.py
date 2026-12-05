@@ -14,7 +14,7 @@ from threading import Lock
 from evomem.common import file_hash
 from phase1_codegen.program import Program, WORKER
 from phase1_codegen.replay_worker import preload_replay_worker
-from .native import _prefix
+from .native import _prefix, native_executor, verify_formal_metrics
 from .panel import save_registration
 from .v5_preparation import pressure_test
 from .workflow import _read, _sync_directory, digest
@@ -61,17 +61,31 @@ def _archive(path, target, expected):
 def _task_bindings(tasks, seeds):
     if not tasks or len(tasks) != len(seeds) or any(type(s) is not int for s in seeds):
         raise ValueError('Each native branch requires one registered seed per task')
-    return [dict(task=digest(t), id=t['id'], family=t['family'], seed=s) for t, s in zip(tasks, seeds)]
+    bindings = []
+    for t, s in zip(tasks, seeds):
+        binding = dict(task=digest(t), id=t['id'], family=t['family'], seed=s)
+        env = t.get('environment', 'alfworld')
+        if env != 'alfworld':
+            native_executor(env)
+            binding.update(environment=env, environment_seed=t['seed'])
+        bindings.append(binding)
+    return bindings
 
 
 def _transaction(native_root, identity, request, request_hash, index, before, previous_prefix, native_row):
     """Verify the original per-task cache binding, independent canonical trace and Actor ledger."""
     item = request['tasks'][index]
+    environment = request.get('environment', 'alfworld')
+    executor = native_executor(environment)
+    if item.get('environment', 'alfworld') != environment:
+        raise ValueError('Native transaction request mixes environments')
     phase = 'learning' if request['stage'] == 'boot' else 'panel'
     directory = native_root / 'episodes' / _identity(identity)
     expected = dict(version=2, evaluator=request['native'], source=request['program_hash'],
                     initial=before, task=item['task'], seed=item['seed'], scope=phase,
                     panel=request_hash, index=index, job=request['job'])
+    if environment != 'alfworld':
+        expected['environment'] = environment
     rejected_boot = native_row['status'] == 'deployed_learning_hook_failure'
     receipt_path = directory / ('learning_failure.json' if rejected_boot else 'complete.json')
     record = _read(receipt_path)
@@ -79,7 +93,7 @@ def _transaction(native_root, identity, request, request_hash, index, before, pr
     if (digest(expected) != identity or record['binding'] != expected
             or record['result_hash'] != digest(result) or result['row'] != native_row
             or native_row['phase'] != phase or native_row['family'] != item['family']
-            or native_row['task_id'] != item['id'] or native_row['environment'] != 'alfworld'
+            or native_row['task_id'] != item['id'] or native_row['environment'] != environment
             or result['episode_wire'] != 'episode.json'
             or not re.fullmatch(r'attempt-[0-9]+', result['attempt'])):
         raise ValueError('Branch transaction differs from its native receipt')
@@ -93,16 +107,27 @@ def _transaction(native_root, identity, request, request_hash, index, before, pr
     ep = json.loads(raw)
     committed = native_row['status'] == 'completed'
     if (ep['task_id'] != item['id'] or ep['phase'] != phase or ep['family'] != item['family']
-            or ep['environment'] != 'alfworld' or ep['seed'] != item['seed']
+            or ep['environment'] != environment or ep['seed'] != item['seed']
+            or (environment != 'alfworld' and (ep['executor'] != executor or ep['environment_seed'] != item['environment_seed']))
             or ep['program_hash'] != request['program_hash'] or ep['error'] != native_row['error']
             or ep['score'] != native_row['native_score'] or ep['native_reward_verified'] is not committed
             or ep['memory_hook']['committed'] is not committed or bool(ep['error']) == committed
             or (committed and (ep['score'] not in (0, 1) or native_row['score'] != ep['score']))
             or (not committed and (ep['score'] is not None or native_row['score'] != (None if rejected_boot else 0)))):
         raise ValueError('Native row differs from the registered transaction or its scored outcome')
-    if not committed and native_row['status'] != (
-            'deployed_learning_hook_failure' if phase == 'learning' else 'method_eval_failure'):
-        raise ValueError('Only verified native outcomes can enter the learning ledger')
+    if committed and environment != 'alfworld' and not verify_formal_metrics(ep, native_row):
+        raise ValueError('Native metrics disagree with the registered terminal grader')
+    if not committed:
+        expected_status = 'deployed_learning_hook_failure' if phase == 'learning' else 'method_eval_failure'
+        if ep.get('error') == 'OutputTruncated' and ep.get('actor_output_failures'):
+            from evomem.inkling_alfworld import verified_budget_failure
+            with (attempt / 'actor.jsonl').open() as stream:
+                actors = [row for line in stream if (row := json.loads(line)).get('role') == 'actor']
+            if not verified_budget_failure(ep, actors, request['program_hash']):
+                raise ValueError('Unverified Actor output penalty in the learning ledger')
+            expected_status = 'method_eval_failure'
+        if native_row['status'] != expected_status:
+            raise ValueError('Only verified native outcomes can enter the learning ledger')
     snapshot = result['snapshot']
     after = snapshot['snapshot_hash']
     expected_prefix = _prefix(previous_prefix, native_row['episode_hash']) if committed else previous_prefix
@@ -123,7 +148,7 @@ def _verified(branch, job, native_root, fingerprint, *, stage, tasks=None, seeds
     request = _read(job / 'branch-request.json')
     completion = _read(job / 'branch-complete.json')
     request_hash = digest(request)
-    if (stage not in ('boot', 'screen', 'revalidation', 'final') or request['stage'] != stage
+    if (stage not in ('boot', 'screen', 'revalidation', 'independent', 'final') or request['stage'] != stage
             or branch['stage'] != stage or request['version'] != 'v6-sequential-branch-1'
             or request['native'] != fingerprint or request_hash != branch['request_hash']
             or completion['request_hash'] != request_hash or digest(branch) != completion['branch_hash']):
@@ -196,7 +221,7 @@ class V6Native:
         return self._run(source, {}, tasks, seeds, job, 'boot')
 
     def evaluate(self, source, memory, tasks, seeds, *, job, stage='screen', family_pool=None):
-        if stage not in ('screen', 'revalidation', 'final'):
+        if stage not in ('screen', 'revalidation', 'independent', 'final'):
             raise ValueError('Unknown v6 evaluation stage')
         if stage == 'final' and memory:
             raise ValueError('Frozen evaluation requires empty starting memory')
@@ -211,8 +236,13 @@ class V6Native:
     def _run(self, source, memory, tasks, seeds, job, stage, *, family_pool=None):
         registered_tasks = _task_bindings(tasks, seeds)
         self.native.engine.check_tasks(tasks)
-        if stage != 'final' and any(Path(t['archive_member']).parts[1] != 'train' for t in tasks):
-            raise ValueError('v6 development can consume only the registered training stream')
+        environment = getattr(self.native, 'environment', 'alfworld')
+        if any(t.get('environment', 'alfworld') != environment for t in tasks):
+            raise ValueError('v6 branch contains tasks from a different environment')
+        if stage != 'final':
+            splits = (Path(t['archive_member']).parts[1] if environment == 'alfworld' else t['split'] for t in tasks)
+            if any(split != 'train' for split in splits):
+                raise ValueError('v6 development can consume only the registered training stream')
         path = Path(job).resolve()
         program = Program(source)
         request = dict(version='v6-sequential-branch-1', job=str(path), stage=stage,
@@ -220,6 +250,8 @@ class V6Native:
                        initial={f: s['snapshot_hash'] for f, s in memory.items()},
                        learning_prefix={f: s['source_log_hash'] for f, s in memory.items()},
                        tasks=registered_tasks)
+        if environment != 'alfworld':
+            request['environment'] = environment
         request['empty_initial'] = self._empty_initial(program, memory, tasks)
         if family_pool is not None:
             request['schedule'] = 'family-parallel-v1'
@@ -289,6 +321,8 @@ class V6Native:
                    program_hash=request['program_hash'], branch_hash=completion['branch_hash'],
                    initial_prefix=request['learning_prefix'], terminal_prefix=chains,
                    terminal_hash=digest(branch['memory']), entries=[digest(e) for e in entries])
+        if 'environment' in request:
+            pub['environment'] = request['environment']
         key = digest(pub)
         _freeze(self.archive / 'publications' / (key + '.json'), pub)
         _sync_directory(self.archive)
@@ -297,7 +331,8 @@ class V6Native:
     def _publication(self, key):
         pub = _read(self.archive / 'publications' / (_identity(key) + '.json'))
         if (digest(pub) != key or pub['version'] != 'v6-whole-branch-publication-1'
-                or pub['stage'] not in ('boot', 'revalidation')):
+                or pub['stage'] not in ('boot', 'revalidation')
+                or pub.get('environment', 'alfworld') != getattr(self.native, 'environment', 'alfworld')):
             raise ValueError('Changed or ineligible learning branch publication')
         return pub
 
@@ -348,11 +383,13 @@ class V6Native:
             raise ValueError('Published episode content hash changed')
         ep = json.loads(raw)
         committed = row['committed']
-        if (ep['task_id'] != row['task_id'] or ep['family'] != row['family'] or ep['environment'] != 'alfworld'
-                or ep['phase'] != row['native_phase'] or ep['program_hash'] != row['program_hash']
+        if (ep['task_id'] != row['task_id'] or ep['family'] != row['family'] or ep['environment'] != pub.get('environment', 'alfworld')
+                or row['environment'] != ep['environment'] or ep['phase'] != row['native_phase'] or ep['program_hash'] != row['program_hash']
                 or ep['native_reward_verified'] is not committed or ep['memory_hook']['committed'] is not committed
                 or ep['score'] != row['native_score'] or bool(ep['error']) == committed):
             raise ValueError('Published ledger disagrees with original native execution')
+        if committed and ep['environment'] != 'alfworld' and not verify_formal_metrics(ep, row):
+            raise ValueError('Published learning episode metrics differ from host grade')
         return ep
 
     def verified_learning_evidence(self, ledger):
@@ -366,9 +403,12 @@ class V6Native:
             raise ValueError('Mother must inherit the published branch terminal memory and code')
         committed = [row for row in ledger if row['committed']]
         boundaries = {i for i in range(1, len(committed)) if committed[i-1]['publication'] != committed[i]['publication']}
+        from .family_replay import configured_workers
+        workers = configured_workers()
+        options = {'replay_workers': workers} if workers > 1 else {}
         with preload_replay_worker(WORKER):
             return self.native.prepare(source, mother_source, mother_memory, committed, metrics_dir=Path(job),
-                                       resume_after=boundaries)
+                                       resume_after=boundaries, **options)
 
     def preflight(self, source, prepared, ledger, *, job):
         self._check_ledger(ledger)

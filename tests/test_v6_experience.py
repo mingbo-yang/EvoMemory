@@ -110,3 +110,73 @@ def test_shared_experience_reaches_diagnose_plan_and_propose(tmp_path):
         if role != 'rsi_diagnose':
             assert reference in view['evidence_ids']
     assert counts == dict(rsi_diagnose=2, rsi_plan_group=2, rsi_propose=2)
+
+
+def test_bank_boundaries_count_observations_independently_of_claim_or_reward():
+    from rsi_paired.v6_experience import bank_observations
+
+    def boundary(index, before, after, status='completed', family='hotpotqa'):
+        return dict(row(index, family=family, score=0), status=status,
+                    evidence={'storage_sample_before': before, 'storage_sample_after': after})
+    rows = [boundary(1, '{}', '{"queries":["x"]}'),
+            boundary(2, '{"queries":["x"]}', '{}'),
+            boundary(3, None, None),
+            boundary(4, '{}', '{}', 'method_eval_failure'),
+            boundary(5, '{}', None, family='stdio')]
+    result = bank_observations({'screen': rows, 'confirm': None, 'empty_stream': []})
+    observed = result['counts_by_family']
+    assert dict(zip(result['columns'], observed['screen']['hotpotqa'])) == dict(
+        completed=3, not_completed=1, observed_before=2, empty_before=1, missing_before=1,
+        observed_after=2, empty_after=1, missing_after=1)
+    assert dict(zip(result['columns'], observed['screen']['stdio'])) == dict(
+        completed=1, not_completed=0, observed_before=1, empty_before=1, missing_before=0,
+        observed_after=0, empty_after=0, missing_after=1)
+    assert observed['confirm'] is None and observed['empty_stream'] == {}
+
+
+def test_observed_banks_are_bound_to_the_scored_source_and_its_phases(tmp_path):
+    old = experience_fixture(tmp_path)
+    assert 'observed_banks' not in old['records']['O1']
+    proposals = read(tmp_path / 'v6_proposals.json')
+    branch = proposals['branches']['old']
+    for slot in branch['slots'].values():
+        slot['hypothesis']['experience_source'] = 'no_prior_experience'
+    for hypothesis in branch['group']['hypotheses']:
+        hypothesis['experience_source'] = 'no_prior_experience'
+    guard = 'terminal_score_guard_line_leaving_state_unchanged'
+    proposals['branches']['old']['slots']['O1'][guard] = 12
+    write(tmp_path / 'v6_proposals.json', proposals)
+    feedback = read(tmp_path / 'feedback.json')
+    feedback['proposal_groups']['old'] = branch['group']
+    for rows in feedback['screen'].values():
+        for item in rows:
+            item['evidence'] = dict(storage_sample_before='{}', storage_sample_after='{}')
+    feedback['screen']['o'][0]['evidence']['storage_sample_after'] = '{"entry":"query"}'
+    mother = 'def store():\n    return 1'
+    records = round_experience(tmp_path, mother, feedback)['records']
+    observed = records['O1']['observed_banks']
+    assert records['O1']['admission'][guard] == 12 and guard not in records['O2']['admission']
+    counts = dict(zip(observed['columns'], observed['counts_by_family']['screen']['cool']))
+    assert counts['empty_before'] == 2 and counts['empty_after'] == 1
+    assert observed['counts_by_family']['confirm'] is None
+    assert records['O2']['observed_banks']['counts_by_family'] == {'screen': None, 'confirm': None}
+
+
+def test_only_private_feedback_v62_role_views_report_bank_observations(tmp_path):
+    from tests.test_v6_roles import feedback
+
+    adapter, _, _, _ = fixture(tmp_path, lambda *_: {})
+    panel = feedback()
+    for typed, environment, expected in [
+            (False, 'hotpotqa', False), (True, 'webshop', False), (True, 'alfworld', False),
+            (True, 'hotpotqa', True), (True, 'apps', True)]:
+        adapter.typed = typed
+        adapter.api.native.environment = environment
+        view = adapter._feedback_view(panel)
+        assert ('observed_banks' in view['screen']) is expected
+        assert ('observed_banks' in view['confirm']) is expected
+        if expected:
+            bank = view['confirm']['observed_banks']
+            counts = dict(zip(bank['columns'], bank['counts_by_family']['parent']['cool']))
+            assert counts['missing_before'] == counts['missing_after'] == 1
+            assert counts['observed_before'] == counts['observed_after'] == 0
