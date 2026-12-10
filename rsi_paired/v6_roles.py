@@ -1,8 +1,10 @@
 """Generate qualified v6 offspring and stage the surviving optimizer's next proposal."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
 
+from evomem.common import dumps
 from phase1_codegen.protocol import FEEDBACK_CONTRACT_ID, PRIVATE_TERMINAL_SCORE_ENVIRONMENTS, public_feedback_contract
 
 from . import v5_inquiry, v5_role_facts, v5_roles, v5_self_role, v6_experience
@@ -115,6 +117,40 @@ def _panel_facts(view):
                 comparisons[f'{phase}.{name}.overall'] = dict(family='all', **{
                     k: sum(p[k] for p in parts) for k in ('tasks', 'parent_successes', 'successes', 'wins', 'losses')})
     return panels, comparisons
+
+
+def _compact_feedback(view):
+    columns = ('samples', 'aligned_actor_requests', 'samples_with_observed_rendering',
+               'actor_requests_with_different_memory', 'samples_with_matched_write_input',
+               'samples_with_comparable_edits', 'samples_with_different_edits')
+    candidates = {}
+    for candidate, details in view['candidate_behavior'].items():
+        families = {}
+        for sample in details['samples']:
+            counts = families.setdefault(sample['family'], Counter())
+            counts['samples'] += 1
+            counts['aligned_actor_requests'] += sample['aligned_actor_requests']
+            rendered = sample['different_rendered_memory']
+            counts['samples_with_observed_rendering'] += rendered is not None
+            counts['actor_requests_with_different_memory'] += rendered or 0
+            counts['samples_with_matched_write_input'] += sample['matched_write_input']
+            edits = sample['different_observed_edits']
+            counts['samples_with_comparable_edits'] += edits is not None
+            counts['samples_with_different_edits'] += edits is True
+        candidates[candidate] = dict(receipt_hash=details['receipt_hash'],
+            by_family={family: [counts[col] for col in columns] for family, counts in families.items()})
+    shown = dict(view, candidate_behavior=dict(
+        scope='Family counts over the registered screen sample. Full samples are archived by receipt hash.',
+        columns=list(columns), candidates=candidates))
+    # Scoped facts already carry the measured outcomes and paired comparisons.
+    for phase in ('screen', 'confirm'):
+        shown[phase] = {key: value for key, value in view[phase].items()
+                        if key not in ('family_scores', 'paired_vs_parent', 'observations')}
+        shown[phase]['observation_receipts'] = {
+            label: {key: row[key] for key in ('task_id', 'family', 'score', 'episode_hash', 'candidate_error')
+                    if key in row}
+            for label, row in view[phase]['observations'].items()}
+    return shown
 
 
 def _provenance(view):
@@ -258,6 +294,10 @@ class V6Roles:
             facts = v5_role_facts.scoped_facts('round_open', mother_hash, panels, samples,
                             comparisons=pairs, provenance=provenance, inquiry_cases=cases.values())
             public = v5_role_facts.bind_cases(public, facts, cases)
+            if ('previous.round_feedback' in inquiry and view.get('candidate_behavior')
+                    and self.api.tokens.count(dumps(view)) > self.api.context // 4):
+                compact = _compact_feedback(view)
+                public['previous.round_feedback'] = inquiry['previous.round_feedback'] = compact
             public['diagnostic_sampling'] = ('learning counts every scored task of the latest published batch. '
                 'published counts the cumulative ledger. learning.<family> contains sampled examples only. '
                 'Missing measurements are unavailable. comparisons are host-calculated on matched tasks.')

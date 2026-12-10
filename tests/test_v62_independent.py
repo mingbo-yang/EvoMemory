@@ -111,6 +111,63 @@ def test_exhausted_reserve_keeps_parent_without_adaptive_retry(tmp_path):
         review.resolve(reviewed,{'p':0,'c':1})
 
 
+@pytest.mark.parametrize('first,second,chosen', [
+    (4, None, 'c'), (3, 0, 'p'), (3, 1, 'c'), (1, 2, 'p'), (1, 3, 'c'),
+    (0, 4, 'c'), (-3, 6, 'p'), (-3, 7, 'c'), (-4, None, 'p'), (None, None, 'p'),
+])
+def test_confirm90_gate_uses_combined_margin_and_round_specific_block(first, second, chosen):
+    locked = dict(parent='p', challenger='c' if first is not None else None)
+    confirmed = {'p': 40}
+    if first is not None:
+        confirmed['c'] = 40 + first
+    blocks = [[f'block-{index}/{slot}' for slot in range(90)] for index in range(10)]
+    plan = review.plan_margin_review(locked, confirmed, blocks, 0, 4)
+    assert plan['block'] == (None if second is None else 4)
+    if second is None:
+        scores = {}
+    else:
+        assert plan['panel_hash'] == digest(blocks[4])
+        scores = {'p': 40, 'c': 40 + second}
+        with pytest.raises(ValueError, match='prelocked'):
+            review.resolve(plan, {'p': 40})
+    assert review.resolve(plan, scores) == chosen
+
+
+def test_confirm90_workflow_retests_a_tied_candidate_and_publishes_its_first_confirmation(tmp_path):
+    class Native(NativeFixture):
+        def evaluate(self, source, memory, tasks, seeds, *, job, stage):
+            self.calls.append((source, memory, stage, list(seeds)))
+            score = int(stage == 'independent' and source == 'child')
+            rows = [dict(task_id=t['id'], family=t['family'], status='completed', score=score,
+                         native_score=score, episode_hash=digest([source, t])) for t in tasks]
+            return dict(rows=rows, memory={'final': stage + source})
+
+    class Roles:
+        def generate_groups(self, journal, **kwargs):
+            return {'old': {'O1': dict(valid=True, source='child', prepared_memory={'own': 'child'})}}
+
+        def reflect_only(self, journal, **kwargs):
+            pass
+
+    def tasks(label, count):
+        return [dict(id=f'{label}/{i}', family='alfworld') for i in range(count)]
+
+    first = tasks('confirm', 90)
+    manifest = dict(seed=42, rounds=[{}, dict(screen=tasks('screen', 60), confirm=first)],
+                    independent_review=dict(rule=review.MARGIN_RULE, blocks=[tasks('unused', 90), tasks('fresh', 90)]))
+    start = dict(reviewer='old', evolver='old', mechanism='parent', memory={'own': 'parent'},
+                 ledger=[], history=[], arm='D')
+    native = Native()
+    with patch('rsi_paired.v62_behavior.record_behavior', return_value={}):
+        state = evolve_round(tmp_path, manifest, 'D', 1, start, None, native, native, Roles())
+    assert state['mechanism'] == 'child'
+    assert state['memory'] == {'final': 'revalidationchild'}
+    assert [entry['task_id'] for entry in state['ledger']] == [task['id'] for task in first]
+    assert _read(tmp_path/'batch/independent_plan.json')['block'] == 1
+    assert {source: memory for source, memory, stage, _ in native.calls if stage == 'independent'} == {
+        'parent': {'own': 'parent'}, 'child': {'own': 'child'}}
+
+
 def test_full_alfworld_schedule_can_reserve_independent_groups(assets):
     from rsi_paired import v6_panel
     archive, holdout = assets

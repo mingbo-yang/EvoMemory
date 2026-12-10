@@ -42,6 +42,15 @@ def choose(locked, scores):
                 role_result=('adopted' if adopt else 'retained') if locked['compare_roles'] else 'no_comparison')
 
 
+def _review_plan(batch, manifest, index, locked, decision, confirmed, sources, start):
+    policy = manifest['independent_review']
+    used = start.get('review_blocks_used', 0)
+    if policy.get('rule') == v6_independent.MARGIN_RULE:
+        return v6_independent.plan_margin_review(locked, _scores(confirmed), policy['blocks'], used, index)
+    return v6_independent.plan_review(batch, locked['parent'], decision['selected'], confirmed, sources,
+                                      policy['blocks'], used)
+
+
 def _candidate_inputs(parent, state, generated):
     inputs = {parent: (state['mechanism'], state['memory'])}
     groups = {}
@@ -156,12 +165,11 @@ def evolve_round(stage, manifest, arm, index, start, prior_feedback, api, native
     if 'independent_review' in manifest:
         blocks = manifest['independent_review']['blocks']
         sources = {key: value[0] for key, value in inputs.items()}
-        plan = v6_independent.plan_review(journal.root, parent, decision['selected'], confirmed, sources,
-                                          blocks, start.get('review_blocks_used', 0))
+        plan = _review_plan(journal.root, manifest, index, locked, decision, confirmed, sources, start)
         journal.seal('independent_plan', plan)
         checked = {}
         if plan['block'] is not None:
-            checked = _evaluate(journal, native, 'independent', [parent, decision['selected']],
+            checked = _evaluate(journal, native, 'independent', [plan['parent'], plan['provisional']],
                                 inputs, blocks[plan['block']], _seed(manifest['seed'], 'review-block', plan['block']))
         review_scores = _scores(checked)
         selected = v6_independent.resolve(plan, review_scores)
@@ -248,7 +256,11 @@ def audit_scoring(stage, manifest, index):
 def _audit_independent(batch, manifest, index, locked, decision, start, state):
     from .v6_native import verify_saved_branch
     parent, child = locked['parent'], decision['selected']
-    blocks = manifest['independent_review']['blocks']
+    policy = manifest['independent_review']
+    blocks = policy['blocks']
+    margin_policy = policy.get('rule') == v6_independent.MARGIN_RULE
+    if margin_policy:
+        child = locked['challenger'] or parent
     sources = {parent: start['mechanism']}
     if child != parent:
         slot = locked['mechanisms'][child]['labels'][0]
@@ -259,8 +271,7 @@ def _audit_independent(batch, manifest, index, locked, decision, start, state):
         raise ValueError('Independent review source differs from locked mechanism')
     original = batch/'jobs/revalidation'
     confirmed = {k: _read(original/k/'result.json')['outcome']['value'] for k in keys}
-    plan = v6_independent.plan_review(batch, parent, child, confirmed, sources, blocks,
-                                      start.get('review_blocks_used', 0))
+    plan = _review_plan(batch, manifest, index, locked, decision, confirmed, sources, start)
     scheduled = plan['block'] is not None
     if (_read(batch/'independent_plan.json') != plan
             or state['review_blocks_used'] != plan['used_before'] + int(scheduled)):
@@ -398,10 +409,10 @@ def run_arm(root, cfg, manifest, arm='D'):
                 bootstrap = manifest['bootstrap'] if index == 0 else []
                 tasks = bootstrap + batch['screen'] + batch['confirm']
                 if 'independent_review' in manifest:
-                    blocks = manifest['independent_review']['blocks']
-                    used = state.get('review_blocks_used', 0)
-                    if used < len(blocks):
-                        tasks += blocks[used]
+                    policy = manifest['independent_review']
+                    block = index if policy['rule'] == v6_independent.MARGIN_RULE else state.get('review_blocks_used', 0)
+                    if block < len(policy['blocks']):
+                        tasks += policy['blocks'][block]
                 with open_stage(stage, cfg, manifest, tasks,
                                 arm=arm, learning_archive=archive) as api:
                     evolve_round(stage, manifest, arm, index, state, feedback, api,

@@ -18,6 +18,7 @@ from . import v6_independent
 
 FORMAL_QUOTAS = dict(bootstrap=10, screen=10, confirm=15)
 FORMAL_ROUNDS = 10
+MARGIN_REVIEW_QUOTAS = dict(clean=19, cool=18, heat=15, light=2, simple=18, two=18)
 
 
 def _scope(rounds, quotas):
@@ -227,10 +228,10 @@ def register_test134(original, frozen):
     return plan
 
 
-def with_independent_review(plan, blocks):
+def with_independent_review(plan, blocks, *, rule=v6_independent.RULE):
     """Version a schedule and precommit fresh, ordered train-only review panels."""
     updated = dict(plan, implementation_version=v6_independent.VERSION,
-                   independent_review=dict(rule=v6_independent.RULE, blocks=blocks))
+                   independent_review=dict(rule=rule, blocks=blocks))
     validate_manifest(updated)
     return updated
 
@@ -240,10 +241,26 @@ def _review_blocks(plan):
     if 'independent_review' not in plan and version in (None, 'evomemory-v6.1'):
         return []
     review = plan.get('independent_review')
-    if (version != v6_independent.VERSION or not isinstance(review, dict) or set(review) != {'rule', 'blocks'}
-            or review['rule'] != v6_independent.RULE):
+    if version != v6_independent.VERSION or not isinstance(review, dict) or set(review) != {'rule', 'blocks'}:
         raise ValueError('Unknown or missing independent review policy')
     blocks = review['blocks']
+    if review['rule'] == v6_independent.MARGIN_RULE:
+        if plan['scope'] != 'formal' or not isinstance(blocks, list) or len(blocks) != FORMAL_ROUNDS:
+            raise ValueError('Expected ten registered 90-task confirmation blocks')
+        if 'environment' in plan:
+            quotas = [Counter(t['family'] for t in round_['confirm']) for round_ in plan['rounds']]
+        else:
+            if 'fixed_test134' not in plan:
+                raise ValueError('Expected the frozen ALFWorld evaluation registration')
+            quotas = [MARGIN_REVIEW_QUOTAS] * FORMAL_ROUNDS
+        if (len(quotas) != len(blocks)
+                or any(not isinstance(block, list) or len(block) != 90
+                       or Counter(t['family'] for t in block) != quota
+                       for block, quota in zip(blocks, quotas))):
+            raise ValueError('Independent confirmation task counts or family quotas changed')
+        return blocks
+    if review['rule'] != v6_independent.RULE:
+        raise ValueError('Unknown independent review policy')
     if not isinstance(blocks, list) or not 1 <= len(blocks) <= 4:
         raise ValueError('Expected one to four preregistered independent review blocks')
     formal = plan['scope'] == 'formal'
@@ -269,11 +286,16 @@ def _validate_interactive_reserve(plan, blocks):
             _, normalized = key(t, i == len(batches)-1 and plan['scope'] == 'formal')
             seen_ids.add(t['id'])
             content.add(normalized)
-    for block in blocks:
+    margin_review = plan['independent_review']['rule'] == v6_independent.MARGIN_RULE
+    for index, block in enumerate(blocks):
         for t in block:
             envelope, normalized = key(t, False)
             if envelope != t or t['id'] in seen_ids or normalized in content:
                 raise ValueError('Independent review task altered or overlaps a registered ID or public input')
+            if margin_review:
+                block_seed = _seed(plan['seed'], 'review-block', index)
+                if t['actor_seed'] != _seed(block_seed, 'independent', t['id']):
+                    raise ValueError('Independent review Actor seed differs from its registered block')
             seen_ids.add(t['id'])
             content.add(normalized)
 
@@ -299,15 +321,17 @@ def validate_manifest(plan):
     groups_seen = set()
     identities = {k: set() for k in ('id', 'archive_member', 'game_sha256')}
 
-    def check_batch(tasks, label, quota, seed, splits):
+    def check_batch(tasks, label, quota, seed, splits, reserved_groups=None):
         if not isinstance(tasks, list) or (quota is not None and Counter(t['family'] for t in tasks) != quota):
             raise ValueError(f'Invalid per-family quotas for {label}')
         if quota is not None:
             _check_order(tasks, seed, label)
+        if reserved_groups is None:
+            reserved_groups = groups_seen
         groups = {t['group_id'] for t in tasks}
-        if groups_seen & groups:
+        if reserved_groups & groups:
             raise ValueError(f'ALFWorld group reused across batches at {label}')
-        groups_seen.update(groups)
+        reserved_groups.update(groups)
         for task in tasks:
             validate_registered_task(task, seed, task['family'], splits)
             for field, used in identities.items():
@@ -351,22 +375,28 @@ def validate_manifest(plan):
         check_batch(tasks, label, dict.fromkeys(MIXED_FAMILIES, quotas[label.split('/')[-1]]), plan['seed'], {'train'})
         for task in tasks:
             groups_by_family[task['family']].add(task['group_id'])
+    margin_review = plan.get('independent_review', {}).get('rule') == v6_independent.MARGIN_RULE
     for i, tasks in enumerate(blocks):
         # The block order is registered verbatim. Each individual review game must have its own group.
         if len({t['group_id'] for t in tasks}) != len(tasks):
             raise ValueError('Repeated ALFWorld group within an independent review block')
-        check_batch(tasks, f'independent/{i}', None, plan['seed'], {'train'})
+        reserved_groups = groups_seen
+        if margin_review:
+            batch = rounds[i]
+            same_round = [*batch['screen'], *batch['confirm'], *(plan['bootstrap'] if i == 0 else [])]
+            reserved_groups = set(exclusions['groups']) | {t['group_id'] for t in plan['final'] + same_round}
+        check_batch(tasks, f'independent/{i}', None, plan['seed'], {'train'}, reserved_groups)
         if 'fixed_test134' in plan:
             review_seed = _seed(plan['seed'], 'review-block', i)
             if any(t.get('actor_seed') != _seed(review_seed, 'independent', t['id']) for t in tasks):
                 raise ValueError('Independent review Actor seeds differ from their registered block')
         for task in tasks:
             groups_by_family[task['family']].add(task['group_id'])
-    needed += sum(len(b) // len(MIXED_FAMILIES) for b in blocks)
     for family, capacity in plan['capacities'].items():
         games = capacity['eligible_train_games']
         groups = capacity['eligible_train_groups']
-        if (type(games) is not int or type(groups) is not int or games < needed
+        reserve_needed = sum(sum(t['family'] == family for t in block) for block in blocks)
+        if (type(games) is not int or type(groups) is not int or games < needed + reserve_needed
                 or not len(groups_by_family[family]) <= groups <= games):
             raise ValueError(f'Invalid development capacity for {family}')
 

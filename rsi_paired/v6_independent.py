@@ -7,6 +7,8 @@ from .workflow import _read, digest
 
 VERSION = 'evomemory-v6.2'
 RULE = 'risk-v1'
+MARGIN_RULE = 'paired-confirm90-margin3-v1'
+MARGIN = 3
 
 
 def paired(left, right):
@@ -99,6 +101,25 @@ def resolve(plan, scores):
     expected = {parent, child} if plan['block'] is not None else set()
     if set(scores) != expected:
         raise ValueError('Independent review scores differ from prelocked pair')
+    if plan['rule'] == MARGIN_RULE:
+        margin = plan['evidence']['first_margin']
+        if scores:
+            margin += scores[child] - scores[parent]
+        return child if margin is not None and margin > MARGIN else parent
     if not plan['reasons']:
         return child
     return child if scores and scores[child] > scores[parent] else parent
+
+
+def plan_margin_review(locked, scores, blocks, used, index):
+    """Precommit a round's fresh 90-task panel for close first confirmations."""
+    parent, challenger = locked['parent'], locked['challenger']
+    margin = scores[challenger] - scores[parent] if challenger is not None else None
+    if not 0 <= used <= index < len(blocks):
+        raise ValueError('Invalid round or cumulative count of paired confirmations')
+    block = index if margin is not None and abs(margin) <= MARGIN else None
+    return dict(rule=MARGIN_RULE, parent=parent, provisional=challenger or parent,
+                used_before=used, block=block,
+                panel_hash=digest(blocks[block]) if block is not None else None,
+                reasons=['first_confirmation_within_three'] if block is not None else [],
+                evidence=dict(first_margin=margin))
